@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- 修复样式表含不合规空 `<fill/>` 的 `.xlsx` 无法打开的问题：此类文件由腾讯文档等第三方工具写出（`<fill>` 无 `patternFill`/`gradientFill` 子元素），openpyxl 解析样式表时抛 `TypeError: expected <class 'openpyxl.styles.fills.Fill'>`，导致整个工作簿解表失败、弹「无法加载文件」。现在加载失败会先检查 `xl/styles.xml`，确认是该问题则在临时副本上把空 fill 归一化为 `<patternFill patternType="none"/>`（Excel 本就把它读作“无填充”，观感不变）后重试；原件与目标路径都不改动，临时副本用完即删。与 fill 无关的解析失败仍按原样报错，不掩盖真实损坏。
+
 ## [1.0.5] - 2026-11-20
 
 ### Added

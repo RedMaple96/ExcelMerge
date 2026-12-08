@@ -12,6 +12,7 @@ import re
 import shutil
 import tempfile
 import weakref
+import xml.etree.ElementTree as ET
 import zipfile
 from copy import copy
 from dataclasses import dataclass, field
@@ -20,6 +21,19 @@ from typing import Dict, List, Optional, Tuple
 from openpyxl import Workbook, load_workbook
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
+
+# 样式表路径与命名空间（修复"不合规 fill"时需要按命名空间定位元素）
+STYLES_XML_PATH = "xl/styles.xml"
+_SPREADSHEET_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_SPREADSHEET_NS_TAG = "{%s}" % _SPREADSHEET_NS
+
+# openpyxl 无法解析的 fill 写法：<fill/>（自闭合空标签）、<fill>  </fill>（无子元素）。
+# 允许可选的命名空间前缀（如 <ns0:fill/>）：第三方工具序列化时可能带前缀，
+# 而 openpyxl 对默认命名空间与前缀命名的解析结果一致，都会抛 Fill 类型错误。
+_MALFORMED_FILL_RE = re.compile(
+    r"<(?:[A-Za-z_][\w.\-]*:)?fill\s*/>"
+    r"|<(?:[A-Za-z_][\w.\-]*:)?fill\s*>\s*</(?:[A-Za-z_][\w.\-]*:)?fill\s*>"
+)
 
 
 @dataclass
@@ -60,9 +74,14 @@ class ExcelLoader:
         - 注意：openpyxl 的 load_workbook 在当前版本没有 keep_styles 参数，
           样式默认就会被保留，因此此处无需也无法显式传入（PRD 中提到的
           keep_styles=True 并非真实参数，样式保留是默认行为）。
+        - 若样式表含不合规 fill（如腾讯文档写出的 `<fill/>`）导致 openpyxl
+          解析失败，会自动在临时副本上归一化后重试，不影响数据与观感；
+          原件与目标路径均不被改动，详见 `_load_workbook_with_fill_repair`。
         """
         ExcelLoader._check_xlsx_extension(path)
-        return load_workbook(path, data_only=False, keep_vba=False)
+        return ExcelLoader._load_workbook_with_fill_repair(
+            path, data_only=False, keep_vba=False
+        )
 
     @staticmethod
     def _check_xlsx_extension(path: str) -> None:
@@ -79,9 +98,108 @@ class ExcelLoader:
         data_only=True 时，公式单元格返回 Excel 上次保存时缓存的计算值
         （而非公式字符串）。配合 load_workbook 使用以同时获取公式与计算值。
         注意：若文件从未被 Excel 打开保存，缓存值可能为 None。
+        - 同样具备不合规 fill 的自动修复重试，保证两侧（公式/缓存值）用同一份
+          可解析的数据，不会出现一侧打开成功、另一侧失败的分裂状态。
         """
         ExcelLoader._check_xlsx_extension(path)
-        return load_workbook(path, data_only=True, keep_vba=False)
+        return ExcelLoader._load_workbook_with_fill_repair(
+            path, data_only=True, keep_vba=False
+        )
+
+    @staticmethod
+    def _load_workbook_with_fill_repair(
+        path: str, data_only: bool, keep_vba: bool
+    ) -> Workbook:
+        """加载工作簿；样式表含不合规 fill 时，在临时修复副本上重试。
+
+        先按原路径常规加载（绝大多数文件一次成功，无额外开销）。若失败，则
+        扫描 `xl/styles.xml`：确有不合规 fill（空 `<fill/>`）时把归档里该 fill
+        归一化为等价合法的 `<fill><patternFill patternType="none"/></fill>`
+        （Excel 对空 fill 的解读本就是"无填充"，观感不变），写入临时副本后
+        重试；否则原样抛错，绝不掩盖真正的解析/损坏问题。
+
+        修复副本在加载完成后即删除：重试得到的 Workbook 已完整驻留内存，
+        后续保存由调用方写回原始路径，因此不依赖该副本继续存在。
+
+        - 返回：openpyxl Workbook
+        - 抛出：首次加载（或修复副本加载）的原始异常
+        """
+        try:
+            return load_workbook(path, data_only=data_only, keep_vba=keep_vba)
+        except Exception:  # noqa: BLE001 — 交由修复分支判定是否可救
+            repaired_path = ExcelLoader._repair_workbook_in_temp(path)
+            if repaired_path is None:
+                raise  # 与不合规 fill 无关的失败：保持原有报错语义
+        try:
+            return load_workbook(
+                repaired_path, data_only=data_only, keep_vba=keep_vba
+            )
+        finally:
+            shutil.rmtree(os.path.dirname(repaired_path), ignore_errors=True)
+
+    @staticmethod
+    def _repair_workbook_in_temp(path: str) -> Optional[str]:
+        """把含不合规 fill 的工作簿复制到临时目录并修复，返回副本路径。
+
+        修复不动原文件、也不覆盖任何目标路径，仅供内部加载重试使用。
+        返回 None 表示该文件不含可修复的空 fill（调用方应原样抛出首次异常）。
+        """
+        try:
+            tmp_dir = None
+            with zipfile.ZipFile(path) as zin:
+                if STYLES_XML_PATH not in zin.namelist():
+                    return None
+                styles = zin.read(STYLES_XML_PATH).decode("utf-8")
+                if not _MALFORMED_FILL_RE.search(styles):
+                    return None
+                repaired_styles = ExcelLoader._normalize_malformed_fills(styles)
+                if repaired_styles == styles:
+                    return None  # 未知写法未发生改写：交给调用方报错
+
+                tmp_dir = tempfile.mkdtemp(prefix="excelmerge_")
+                tmp_path = os.path.join(tmp_dir, os.path.basename(path))
+                with zipfile.ZipFile(
+                    tmp_path, "w", zipfile.ZIP_DEFLATED
+                ) as zout:
+                    for item in zin.infolist():
+                        data = (
+                            repaired_styles.encode("utf-8")
+                            if item.filename == STYLES_XML_PATH
+                            else zin.read(item.filename)
+                        )
+                        zout.writestr(item, data)
+            return tmp_path
+        except Exception:  # noqa: BLE001 — 修复失败不应掩盖首次加载异常
+            if tmp_dir:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            return None
+
+    @staticmethod
+    def _normalize_malformed_fills(styles_xml: str) -> str:
+        """把 `xl/styles.xml` 中无子元素的 fill 归一化为合法 `<patternFill>`。
+
+        仅在确实存在不合规 fill 时改写；保留其余全部节点与属性（含 `count`），
+        因此对 Excel/WPS 等宽容读取方而言文件语义不变。
+        """
+        if not _MALFORMED_FILL_RE.search(styles_xml):
+            return styles_xml
+
+        root = ET.fromstring(styles_xml)
+        fills = root.find(_SPREADSHEET_NS_TAG + "fills")
+        if fills is None:
+            return styles_xml
+
+        repaired = 0
+        for fill in list(fills):
+            if len(fill) == 0:  # 无 patternFill / gradientFill 子元素
+                pattern_fill = ET.SubElement(
+                    fill, _SPREADSHEET_NS_TAG + "patternFill"
+                )
+                pattern_fill.set("patternType", "none")
+                repaired += 1
+        if repaired == 0:
+            return styles_xml
+        return ET.tostring(root, encoding="unicode")
 
     @staticmethod
     def get_sheet_names(wb: Workbook) -> List[str]:

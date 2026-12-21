@@ -60,13 +60,13 @@ ExcelMerge/
 │   │   ├── column_settings_dialog.py   # key/ignore column settings
 │   │   ├── license_dialog.py  #   activation dialog
 │   │   └── themes.py          #   dark/light themes
-│   ├── utils/license.py       # license check
-│   └── license_server/        # license server helpers
-├── excel-activation-server/   # standalone activation server (Express + SQLite)
+│   └── utils/license.py       # license check (activation server is deployed separately)
 ├── packaging/                 # macOS / Windows build scripts
 ├── scripts/                   # CLI launcher & Git difftool setup
 └── tests/                     # unit tests (~90 cases)
 ```
+
+> Note: the standalone activation server (`excel-activation-server/`) is a local deployment directory and is not included in this Git repository. Point the client at a server with the `EXCEL_MERGE_ACTIVATION_SERVER` environment variable.
 
 ## Quick Start
 

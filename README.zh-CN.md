@@ -59,13 +59,13 @@ ExcelMerge/
 │   │   ├── column_settings_dialog.py   # 关键列/忽略列设置
 │   │   ├── license_dialog.py  #   在线激活对话框
 │   │   └── themes.py          #   深色/浅色主题
-│   ├── utils/license.py       # 授权校验
-│   └── license_server/        # 授权服务端辅助
-├── excel-activation-server/   # 独立在线授权服务（Express + SQLite）
+│   └── utils/license.py       # 授权校验（在线授权服务需另行部署）
 ├── packaging/                 # macOS / Windows 打包脚本
 ├── scripts/                   # CLI 启动与 Git difftool 配置脚本
 └── tests/                     # 单元测试（约 90 个用例）
 ```
+
+> 注：独立在线授权服务 `excel-activation-server/` 为本地部署目录，未纳入本 Git 仓库；客户端服务地址可用 `EXCEL_MERGE_ACTIVATION_SERVER` 环境变量覆盖。
 
 ## 快速开始
 

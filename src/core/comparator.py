@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 import bisect
-from collections import defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Set, Tuple
 
@@ -331,31 +331,50 @@ class ExcelComparator:
     def _select_header_row(left: SheetData, right: SheetData) -> int:
         """选择用于列对齐的表头行。
 
-        扫描两侧共有的行，返回"同位置非空且值相等的单元格数"最多的一行
-        （同分取最早）。表头行通常列名覆盖完整且两侧一致，得分最高；
-        标题/摘要行只有部分列有值，得分低；数据行即使值相同也不会比
-        更早出现的表头行优先（同分取最早），因此不会误选数据行。
+        表头行是“列名”所在行。得分按顺序比较：
+        1) 两侧跨列的值重合数（列被重排也能认出同一行表头）；
+        2) 文本型（非纯数字）不同值个数——数据行常见 0/1 等数值，不能因为
+           两侧恰巧同值就抢占表头（如列重排后首条数据两侧都是 1,0,0）；
+        3) 同位置相等数（更保守的旧判据，作为最后 tie-break）。
+        同分取最早。
         """
         n_rows = min(len(left.values), len(right.values))
         if n_rows == 0:
             return 0
         n_cols = min(left.max_col, right.max_col)
         best_row = 0
-        best_score = -1
+        best_key = None
+
+        def _is_number(text: str) -> bool:
+            try:
+                float(text.replace(",", ""))
+                return True
+            except ValueError:
+                return False
+
         for r in range(n_rows):
             lrow = left.values[r]
             rrow = right.values[r]
-            score = 0
+            lvals = [lrow[c] for c in range(n_cols) if c < len(lrow) and lrow[c] != ""]
+            rvals = [rrow[c] for c in range(n_cols) if c < len(rrow) and rrow[c] != ""]
+            cross_matches = sum((Counter(lvals) & Counter(rvals)).values())
+            text_values = {
+                v for v in (lvals + rvals)
+                if v and not _is_number(v.strip())
+            }
+            same_pos = 0
             for c in range(n_cols):
                 lv = lrow[c] if c < len(lrow) else ""
                 rv = rrow[c] if c < len(rrow) else ""
                 if lv != "" and lv == rv:
-                    score += 1
-            if score > best_score:
-                best_score = score
+                    same_pos += 1
+            key = (cross_matches, len(text_values), same_pos)
+            if best_key is None or key > best_key:
+                best_key = key
                 best_row = r
-                # 已是理论最高分，后续行不可能更优，提前退出
-                if score == n_cols:
+                # 理论最高分（全部跨列重合、全部为非数字文本、同位置全等）
+                # → 后续行不可能更优，提前结束（大表快路径，与旧行为等价）。
+                if key == (n_cols, n_cols, n_cols):
                     return best_row
         return best_row
 
@@ -833,50 +852,44 @@ class ExcelComparator:
             for j in range(n_right)
         ]
 
-        consumed_right: Set[int] = set()
-        pairs: List[Tuple[int, Optional[int]]] = []
-        right_key_first: dict = {}
+        # key -> 右侧行号队列：每匹配一个键就弹出最靠前的未用行（首次未消费
+        # 优先，保留重复键先到先配）。旧实现每匹配一次都从头线性扫到下一个
+        # 同键，唯一键时会扫到列表末尾 → O(n²)（12000 行约 2s）。
+        right_positions: dict = defaultdict(deque)
         for j in range(n_right):
-            k = right_keys[j]
-            if k not in right_key_first:
-                right_key_first[k] = j
-
+            right_positions[right_keys[j]].append(j)
+        pairs: List[Tuple[int, Optional[int]]] = []
+        consumed_right: Set[int] = set()
         for i in range(n_left):
-            k = left_keys[i]
-            j = right_key_first.get(k)
-            if j is not None and j not in consumed_right:
-                consumed_right.add(j)
+            candidates = right_positions.get(left_keys[i])
+            if candidates:
+                j = candidates.popleft()
                 pairs.append((i, j))
-                nxt = j + 1
-                while nxt < n_right and (
-                    right_keys[nxt] != k or nxt in consumed_right
-                ):
-                    nxt += 1
-                if nxt < n_right and right_keys[nxt] == k:
-                    right_key_first[k] = nxt
-                else:
-                    right_key_first.pop(k, None)
+                consumed_right.add(j)
             else:
                 pairs.append((i, None))
 
         unconsumed_right = [j for j in range(n_right) if j not in consumed_right]
 
-        # 计算每个未消费右侧行的插入位置（其前已配对的右侧行数）。
-        # 原实现为 O(unconsumed * pairs) 线性扫描，大文件下退化为 O(n²)；
-        # 改为对已配对右侧行索引排序后用 bisect 二分查找，降为 O(n log n)。
+        # 每个未消费右侧行按“其前面已有多少已配对的右侧行”分组。
+        # 这个计数必须与“当前已实际输出的右侧配对数量”比较，而不是与
+        # enumerate(pairs) 的下标比较——pairs 里还夹着 left_only 行，
+        # 会把 right_only 行挂到前一匹配行之前（如 1,4,3）。
         paired_right_sorted = sorted(
             ri for (_li, ri) in pairs if ri is not None
         )
-        right_by_pos: dict = defaultdict(list)
+        right_by_rank: dict = defaultdict(list)
         for j in unconsumed_right:
-            count = bisect.bisect_left(paired_right_sorted, j)
-            right_by_pos[count].append(j)
-        for v in right_by_pos.values():
+            rank = bisect.bisect_left(paired_right_sorted, j)
+            right_by_rank[rank].append(j)
+        for v in right_by_rank.values():
             v.sort()
         cmp_spec = ExcelComparator._build_compare_spec(aligned_cols, ignore_set)
 
-        for idx, (li, ri) in enumerate(pairs):
-            for j in right_by_pos.get(idx, []):
+        emitted_right = 0
+        for (li, ri) in pairs:
+            # 在下一个已匹配右侧行出现之前，挂上这一段右侧独占行
+            for j in right_by_rank.pop(emitted_right, []):
                 append_pair(None, j, "right_only")
             if ri is None:
                 append_pair(li, None, "left_only")
@@ -890,7 +903,8 @@ class ExcelComparator:
                     li, ri, "same" if equal else "different",
                     [] if equal else diff_cells,
                 )
-        for j in right_by_pos.get(len(pairs), []):
+                emitted_right += 1
+        for j in right_by_rank.pop(emitted_right, []):
             append_pair(None, j, "right_only")
 
     @staticmethod

@@ -8,8 +8,10 @@
 from __future__ import annotations
 
 import os
+import posixpath
 import re
 import shutil
+import stat
 import tempfile
 import weakref
 import xml.etree.ElementTree as ET
@@ -17,6 +19,7 @@ import zipfile
 from copy import copy
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
+from xml.sax.saxutils import escape as _xml_escape
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.utils import get_column_letter
@@ -423,6 +426,19 @@ class ExcelLoader:
             return ""
 
     @staticmethod
+    def invalidate_cached_values(wb: Workbook) -> None:
+        """标记工作簿的公式缓存值已失效（任何写入/移动后调用）。
+
+        缓存结果与公式及它引用的所有输入绑定。只要发生过编辑，就无法低成本
+        判断哪些公式仍可沿用旧缓存；此处统一作废全部缓存，保存时让
+        fullCalcOnLoad 生效，由 Excel/WPS 打开后重新计算。
+        """
+        try:
+            setattr(wb, "_excelmerge_cache_invalid", True)
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
     def copy_cell_value(
         src_cell, tgt_cell, cached_value: Optional[str] = None
     ) -> None:
@@ -444,10 +460,21 @@ class ExcelLoader:
             tgt_cell.value = text
         else:
             tgt_cell.value = value
+            # 源为普通文本且恰好以 "=" 开头时，openpyxl 赋值会自动判成公式。
+            # 按源单元格 data_type 纠正回文本（OOXML: t="s"），避免篡改语义。
+            if (
+                isinstance(value, str)
+                and getattr(src_cell, "data_type", None) != "f"
+            ):
+                tgt_cell.data_type = "s"
+
+        # 任何单元格值写入都意味着公式/输入可能变了，旧计算结果不再可信
+        wb = tgt_cell.parent.parent if tgt_cell.parent else None
+        if wb is not None:
+            ExcelLoader.invalidate_cached_values(wb)
 
         # 记录缓存值，保存时注入 XML
         if cached_value is not None:
-            wb = tgt_cell.parent.parent if tgt_cell.parent else None
             ws_name = tgt_cell.parent.title if tgt_cell.parent else None
             if wb is not None and ws_name:
                 if not hasattr(wb, "_pending_cached_values"):
@@ -462,36 +489,83 @@ class ExcelLoader:
 
         - cached_wb: data_only=True 加载的同源工作簿副本，用于保留未修改公式单元格的原有缓存值。
           若为 None，则仅注入 _pending_cached_values 中的新缓存值（其他公式单元格缓存值将丢失）。
-        - 先用 openpyxl 保存到临时文件
+        - 全部写入真实目标同目录的临时文件；先校验 ZIP / 公式 / 数据读取，成功后才
+          os.replace 原子提交。写入或校验失败时原目标逐字节保持不变。
         - 收集所有公式单元格的缓存值（以 cached_wb 为基底，_pending_cached_values 覆盖新增/修改）
         - 解析 workbook.xml 建立 sheet_name -> sheet_xml_path 映射
         - 扫描每个 sheet XML，为有缓存值的公式单元格替换/插入 <v> 标签
-        - 移动到目标路径
-        - fullCalcOnLoad 设为 False（保留缓存值，不强制重算）
+        - 只要发生过编辑（缓存已统一作废），或本次没有任何缓存可写，就设置
+          fullCalcOnLoad 让 Excel/WPS 打开后重算，绝不把旧结果当新结果。
         """
+        cache_invalid = bool(getattr(wb, "_excelmerge_cache_invalid", False))
+        cached_values = (
+            {} if cache_invalid
+            else ExcelLoader._collect_all_cached_values(wb, cached_wb)
+        )
+
         try:
-            wb.calculation.fullCalcOnLoad = False
+            wb.calculation.fullCalcOnLoad = bool(cache_invalid or not cached_values)
         except Exception:  # noqa: BLE001
             pass
 
-        # 收集所有需要注入的缓存值
-        cached_values = ExcelLoader._collect_all_cached_values(wb, cached_wb)
-
-        if not cached_values:
-            wb.save(path)
-            return
-
-        # 保存到临时文件，再注入缓存值后写到目标路径
-        tmp_fd, tmp_path = tempfile.mkstemp(
-            suffix=".xlsx", prefix="excelmerge_"
-        )
-        os.close(tmp_fd)
+        # 解析符号链接：在真实目标同目录建临时文件，os.replace 才写回真实文件
+        target = os.path.realpath(path)
+        directory = os.path.dirname(target) or "."
+        tmp_path = None
+        tmp_injected = None
         try:
+            tmp_fd, tmp_path = tempfile.mkstemp(
+                suffix=".xlsx", prefix=".excelmerge_", dir=directory
+            )
+            os.close(tmp_fd)
             wb.save(tmp_path)
-            ExcelLoader._inject_cached_values(tmp_path, path, cached_values)
-        finally:
-            if os.path.exists(tmp_path):
+            if cached_values:
+                tmp_fd2, tmp_injected = tempfile.mkstemp(
+                    suffix=".xlsx", prefix=".excelmerge_", dir=directory
+                )
+                os.close(tmp_fd2)
+                ExcelLoader._inject_cached_values(
+                    tmp_path, tmp_injected, cached_values
+                )
                 os.remove(tmp_path)
+                tmp_path = tmp_injected
+                tmp_injected = None
+
+            # 校验必须在覆盖前完成：ZIP 结构 + 公式读取 + data_only 读取
+            ExcelLoader._validate_saved_workbook(tmp_path)
+            # 尽量保留原文件权限（可执行位等）
+            if os.path.exists(target):
+                try:
+                    os.chmod(tmp_path, stat.S_IMODE(os.stat(target).st_mode))
+                except OSError:
+                    pass
+            os.replace(tmp_path, target)
+            tmp_path = None
+        finally:
+            for leftover in (tmp_path, tmp_injected):
+                if leftover and os.path.exists(leftover):
+                    try:
+                        os.remove(leftover)
+                    except OSError:
+                        pass
+
+    @staticmethod
+    def _validate_saved_workbook(path: str) -> None:
+        """校验待提交的 xlsx：ZIP 完整、公式模式可读、data_only 可读。"""
+        try:
+            with zipfile.ZipFile(path) as zf:
+                bad = zf.testzip()
+                if bad is not None:
+                    raise ValueError(f"ZIP 校验失败: {bad}")
+                # 确认所有 sheet XML 都是格式良好的 XML
+                for name in zf.namelist():
+                    if name.startswith("xl/worksheets/") and name.endswith(".xml"):
+                        ET.fromstring(zf.read(name))
+            wb = load_workbook(path, data_only=False)
+            if ExcelLoader.has_formula_cells(wb):
+                load_workbook(path, data_only=True)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"保存后完整性校验失败: {exc}") from exc
 
     @staticmethod
     def _is_formula_cell(cell) -> bool:
@@ -499,8 +573,9 @@ class ExcelLoader:
         value = cell.value
         if value is None:
             return False
-        # 公式字符串（以 = 开头）
-        if isinstance(value, str) and value.startswith("="):
+        # 以 openpyxl 解析出的 data_type 为准：普通文本即使以 "=" 开头
+        # （data_type == "s"）也不是公式，不能仅凭字符串首字符判断。
+        if getattr(cell, "data_type", None) == "f":
             return True
         # ArrayFormula / DataTableFormula 等公式对象
         if getattr(value, "text", None) is not None:
@@ -510,14 +585,16 @@ class ExcelLoader:
     @staticmethod
     def _collect_all_cached_values(
         wb: Workbook, cached_wb: Optional[Workbook]
-    ) -> Dict[str, Dict[str, str]]:
+    ) -> Dict[str, Dict[str, Tuple[str, str]]]:
         """收集所有公式单元格的缓存值，用于保存时注入XML。
 
         1. 以 cached_wb（data_only=True副本）中所有公式单元格的缓存值为基底（保留未修改单元格的缓存值）
         2. 用 _pending_cached_values 中的值覆盖（合并操作新增/修改的单元格）
-        返回格式: {sheet_name: {coordinate: cached_value_str}}
+        返回格式: {sheet_name: {coordinate: (文字, 类型标记)}}；
+        类型标记为 "str" / "n" / "b" / "e"，保存时据此设置 <c t="...">，
+        避免把文本 "00123" 当数字、把数字当字符串。
         """
-        result: Dict[str, Dict[str, str]] = {}
+        result: Dict[str, Dict[str, Tuple[str, str]]] = {}
 
         # 第一步：从 cached_wb 收集基底缓存值
         if cached_wb is not None:
@@ -526,7 +603,7 @@ class ExcelLoader:
                     continue
                 ws = wb[sheet_name]
                 cached_ws = cached_wb[sheet_name]
-                sheet_values: Dict[str, str] = {}
+                sheet_values: Dict[str, Tuple[str, str]] = {}
                 # 遍历主wb中所有实际存在的单元格（_cells 字典，仅碰有值单元格），
                 # 对公式单元格从cached_wb取缓存值。
                 # 与 iter_rows 相比避免物化整行 EmptyCell，大表保存提速明显。
@@ -534,9 +611,9 @@ class ExcelLoader:
                     if ExcelLoader._is_formula_cell(cell):
                         try:
                             cached_cell = cached_ws[cell.coordinate]
-                            cached_val = cached_cell.value
-                            if cached_val is not None:
-                                sheet_values[cell.coordinate] = ExcelLoader._stringify(cached_val)
+                            entry = ExcelLoader._cached_entry_from_cell(cached_cell)
+                            if entry is not None:
+                                sheet_values[cell.coordinate] = entry
                         except Exception:
                             pass
                 if sheet_values:
@@ -549,9 +626,50 @@ class ExcelLoader:
         for sheet_name, coords in pending.items():
             if sheet_name not in result:
                 result[sheet_name] = {}
-            result[sheet_name].update(coords)
+            for coord, val in coords.items():
+                if isinstance(val, tuple):
+                    result[sheet_name][coord] = val
+                else:
+                    text = str(val)
+                    result[sheet_name][coord] = (
+                        text, ExcelLoader._infer_cached_kind(text)
+                    )
 
         return result
+
+    @staticmethod
+    def _cached_entry_from_cell(cached_cell) -> Optional[Tuple[str, str]]:
+        """把 data_only 工作簿中的缓存结果转成 (文字, OOXML 类型标记)。"""
+        value = cached_cell.value
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return ("1" if value else "0", "b")
+        if isinstance(value, (int, float)):
+            return (str(value), "n")
+        if isinstance(value, str):
+            if getattr(cached_cell, "data_type", None) == "e":
+                return (value, "e")
+            return (value, "str")
+        # 日期等：按 Excel 序列值写回，失败则退化为字符串
+        try:
+            from openpyxl.utils.datetime import to_excel
+
+            return (str(to_excel(value)), "n")
+        except Exception:  # noqa: BLE001
+            return (ExcelLoader._stringify(value), "str")
+
+    @staticmethod
+    def _infer_cached_kind(text: str) -> str:
+        """无类型信息的 pending 值做保守推断：只把普通十进制数字当数值。"""
+        stripped = text.strip()
+        if re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", stripped):
+            # 保留前导零的文本（如 "00123"）按文本处理
+            if len(stripped.lstrip("+-")) > 1 and stripped.lstrip("+-").startswith("0"):
+                if not stripped.lstrip("+-").startswith("0."):
+                    return "str"
+            return "n"
+        return "str"
 
     @staticmethod
     def _get_sheet_xml_mapping(
@@ -562,46 +680,44 @@ class ExcelLoader:
         xlsx 内部结构:
         - xl/workbook.xml 的 <sheets><sheet name="..." r:id="rIdX"/></sheets>
         - xl/_rels/workbook.xml.rels 的 <Relationship Id="rIdX" Target="worksheets/sheetN.xml"/>
+
+        用 XML 解析器读取并用其反转义后的 name 值：用正则抓 name="..." 会把
+        R&amp;D 这样的表名读成字面 "R&amp;D"，与 openpyxl 里的 "R&D" 对不上，
+        导致该表缓存全部丢失。
         """
         sheet_name_to_rid: Dict[str, str] = {}
         rid_to_target: Dict[str, str] = {}
 
-        # 解析 workbook.xml 获取 sheet_name -> rId
         try:
-            wb_xml = zin.read("xl/workbook.xml").decode("utf-8")
-            # 匹配所有 <sheet ...> 或 <sheet .../> 标签
-            for m in re.finditer(r'<sheet\s[^>]*?/?>', wb_xml):
-                tag = m.group(0)
-                name_match = re.search(r'name="([^"]+)"', tag)
-                rid_match = re.search(r'r:id="([^"]+)"', tag)
-                if name_match and rid_match:
-                    sheet_name_to_rid[name_match.group(1)] = rid_match.group(1)
+            wb_root = ET.fromstring(zin.read("xl/workbook.xml"))
+            rels_root = ET.fromstring(zin.read("xl/_rels/workbook.xml.rels"))
         except Exception:
             return {}
 
-        # 解析 workbook.xml.rels 获取 rId -> Target
-        try:
-            rels_xml = zin.read("xl/_rels/workbook.xml.rels").decode("utf-8")
-            # 匹配所有 <Relationship ...> 或 <Relationship .../> 标签
-            for m in re.finditer(r'<Relationship\s[^>]*?/?>', rels_xml):
-                tag = m.group(0)
-                id_match = re.search(r'Id="([^"]+)"', tag)
-                target_match = re.search(r'Target="([^"]+)"', tag)
-                if not id_match or not target_match:
-                    continue
-                rid = id_match.group(1)
-                target = target_match.group(1)
-                # Target 可能是 "/xl/worksheets/sheet1.xml"（绝对路径）或
-                # "worksheets/sheet1.xml"（相对于 xl/ 的路径）
-                # 统一去掉前导 / 前缀
-                if target.startswith("/"):
-                    target = target[1:]
-                # 如果不是以 xl/ 开头，加上 xl/ 前缀（相对于 xl/ 的路径）
-                if not target.startswith("xl/"):
-                    target = "xl/" + target
-                rid_to_target[rid] = target
-        except Exception:
-            return {}
+        rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        rid_attr = "{%s}id" % rel_ns
+
+        for el in wb_root.iter():
+            if el.tag.rsplit("}", 1)[-1] != "sheet":
+                continue
+            name = el.get("name")
+            rid = el.get(rid_attr) or el.get("id")
+            if name is not None and rid:
+                sheet_name_to_rid[name] = rid
+
+        for el in rels_root.iter():
+            if el.tag.rsplit("}", 1)[-1] != "Relationship":
+                continue
+            rid = el.get("Id")
+            target = el.get("Target")
+            if not rid or not target:
+                continue
+            if target.startswith("/"):
+                target = target.lstrip("/")
+            else:
+                # Target 相对于 xl/ 目录（如 worksheets/sheet1.xml）
+                target = posixpath.normpath(posixpath.join("xl", target))
+            rid_to_target[rid] = target
 
         # 组装 sheet_name -> xml_path
         mapping: Dict[str, str] = {}
@@ -662,12 +778,14 @@ class ExcelLoader:
 
     @staticmethod
     def _inject_xml_cached_values(
-        xml: str, value_map: Dict[str, str]
+        xml: str, value_map: Dict[str, Tuple[str, str]]
     ) -> str:
         """注入缓存值到单个 sheet XML。
 
         匹配公式单元格 <c ...><f...>...</f>...<v.../></c> 或 <c ...><f...>...</f>...<v>...</v></c>，
         将 <v> 替换为对应缓存值；若无 <v> 则插入。正确处理 openpyxl 生成的自闭合 <v />。
+        缓存文字必须做 XML 转义（& < >），并按缓存值的真实类型写 <c t="...">；
+        不能按“看起来像数字”猜类型，否则 "00123" 会被 Excel 当数字 123。
         """
         # 匹配c标签，支持 r 属性不在第一个位置，支持自闭合<v/>
         pattern = re.compile(
@@ -682,7 +800,12 @@ class ExcelLoader:
                 return m.group(0)
             attrs = m.group("attrs")
             inner = m.group("inner")
-            cached = value_map[ref]
+            entry = value_map[ref]
+            if isinstance(entry, tuple):
+                cached, kind = entry
+            else:
+                cached = str(entry)
+                kind = ExcelLoader._infer_cached_kind(cached)
 
             # 必须是公式单元格（包含 <f 标签）
             if "<f" not in inner:
@@ -690,27 +813,17 @@ class ExcelLoader:
 
             # 移除所有现有的 v 标签（包括自闭合 <v/> 和成对 <v>...</v>）
             inner = re.sub(r'<v\s[^>]*/>', '', inner)
-            inner = re.sub(r'<v[^>]*/>', '', inner)
-            inner = re.sub(r'<v[^>]*>[^<]*</v>', '', inner)
+            inner = re.sub(r'<v(?:\s[^>]*)?>.*?</v\s*>', '', inner, flags=re.DOTALL)
 
-            # 判断是否为字符串结果
-            is_str = not (
-                cached.lstrip("-").replace(".", "", 1).isdigit()
-            )
-
-            # 处理 <c> 标签上的 t 属性
-            if is_str:
-                if 't="' in attrs:
-                    attrs = re.sub(r't="[^"]*"', 't="str"', attrs)
-                else:
-                    attrs = attrs + ' t="str"'
-            else:
-                attrs = re.sub(r'\s*t="[^"]*"', '', attrs)
+            # 按真实类型处理 <c> 标签上的 t 属性（先移除旧值再设置）
+            attrs = re.sub(r'(?:^|\s)t="[^"]*"', '', attrs)
+            if kind in ("str", "b", "e"):
+                attrs = attrs.rstrip() + f' t="{kind}"'
 
             # 在 </f> 后面插入新的 <v> 标签
-            new_v = f"<v>{cached}</v>"
+            new_v = f"<v>{_xml_escape(cached)}</v>"
             # 找到 </f> 的位置，在其后插入
-            f_close_match = re.search(r'</f\s*>', inner)
+            f_close_match = re.search(r'</f\s*>|<f\b[^>]*/>', inner)
             if f_close_match:
                 insert_pos = f_close_match.end()
                 inner = inner[:insert_pos] + new_v + inner[insert_pos:]

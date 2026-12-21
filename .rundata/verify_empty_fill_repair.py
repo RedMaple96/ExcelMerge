@@ -2,7 +2,8 @@
 
 复现用户报错场景：git difftool --dir-diff 生成 /var/folders/.../T/git-blob-*/ 临时目录，
 其中是仓库 blob 原样内容；ExcelMerge 走 LoadWorkbookWorker → ExcelLoader.load_workbook。
-运行：python3 .rundata/verify_empty_fill_repair.py
+运行：python3 .rundata/verify_empty_fill_repair.py <含空 fill 的 xlsx 路径>
+（也可用环境变量 EXCELMERGE_FILL_FIXTURE 指定）。默认不依赖开发机绝对路径。
 """
 
 import hashlib
@@ -17,7 +18,7 @@ from openpyxl import load_workbook as raw_load  # noqa: E402
 from src.core.excel_loader import ExcelLoader  # noqa: E402
 from src.gui.workers import LoadWorkbookWorker  # noqa: E402
 
-SRC = "/Users/liangwenze/xiyou2d-doc/007_输赢配置.xlsx"
+SRC = os.environ.get("EXCELMERGE_FILL_FIXTURE", "")
 
 
 def sha(path: str) -> str:
@@ -26,9 +27,14 @@ def sha(path: str) -> str:
 
 
 def main() -> int:
+    src = sys.argv[1] if len(sys.argv) > 1 else SRC
+    if not src or not os.path.isfile(src):
+        print("用法: python3 .rundata/verify_empty_fill_repair.py <含空 fill 的 xlsx 路径>")
+        print("     或设置环境变量 EXCELMERGE_FILL_FIXTURE=<路径>")
+        return 2
     blob_dir = tempfile.mkdtemp(prefix="git-blob-")
     blob = os.path.join(blob_dir, "007_输赢配置.xlsx")
-    shutil.copy2(SRC, blob)
+    shutil.copy2(src, blob)
     before = sha(blob)
 
     print(f"[1] blob 路径: {blob}")

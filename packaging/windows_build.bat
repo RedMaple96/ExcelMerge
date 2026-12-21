@@ -16,6 +16,12 @@ python -m PyInstaller ^
     --hidden-import openpyxl ^
     main.py
 
+if errorlevel 1 (
+    echo.
+    echo ❌ 构建失败，请查看上面的错误信息。
+    exit /b 1
+)
+
 echo.
 echo ✅ .exe 构建完成: dist\Excel Merge.exe
 pause

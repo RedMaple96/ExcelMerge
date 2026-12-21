@@ -73,6 +73,17 @@ class ExcelMerger:
         target_ws.sheet_view.showGridLines = source_ws.sheet_view.showGridLines
         if source_ws.auto_filter.ref:
             target_ws.auto_filter.ref = source_ws.auto_filter.ref
+        # 整表覆盖也走这里：手工 copy_sheet 以前会丢掉隐藏状态、批注、
+        # 超链接和下拉数据验证。至少把这几类常用结构一并复制。
+        target_ws.sheet_state = source_ws.sheet_state
+        for row, col, src_cell in ExcelLoader._iter_cells(source_ws):
+            tgt_cell = target_ws.cell(row=row, column=col)
+            if src_cell.comment is not None:
+                tgt_cell.comment = copy(src_cell.comment)
+            if src_cell.hyperlink is not None:
+                tgt_cell.hyperlink = copy(src_cell.hyperlink)
+        for data_validation in source_ws.data_validations.dataValidation:
+            target_ws.add_data_validation(copy(data_validation))
         return target_ws
 
     @staticmethod
@@ -96,15 +107,22 @@ class ExcelMerger:
 
         用于文件级整体替换：新工作簿仅含源工作簿内容的副本，
         目标侧路径保持不变，保存时写回目标侧原路径。
-        """
-        from openpyxl import Workbook as _Workbook
 
-        new_wb = _Workbook()
-        default_ws = new_wb.active
-        new_wb.remove(default_ws)
-        for name in source_wb.sheetnames:
-            source_data = ExcelLoader.extract_sheet_data(source_wb[name])
-            ExcelMerger.copy_sheet_to_workbook(source_data, new_wb, name)
+        通过 openpyxl 序列化再读回进行深克隆：手写“从空工作簿逐项搬属性”
+        会漏掉隐藏状态、批注、超链接、数据验证、条件格式、表格、图表、
+        打印设置等；序列化往返能完整保留 openpyxl 支持的结构。
+        """
+        from io import BytesIO
+
+        from openpyxl import load_workbook as _load_workbook
+
+        buffer = BytesIO()
+        source_wb.save(buffer)
+        buffer.seek(0)
+        new_wb = _load_workbook(buffer)
+        # 源工作簿若已编辑过，它的公式缓存本就不可信，新工作簿延续该状态
+        if getattr(source_wb, "_excelmerge_cache_invalid", False):
+            ExcelLoader.invalidate_cached_values(new_wb)
         return new_wb
 
     # ------------------------------------------------------------------ #
@@ -132,10 +150,21 @@ class ExcelMerger:
                 continue
 
     @staticmethod
+    def _detach_merged_ranges(ws: Worksheet) -> None:
+        """只移除合并关系、不在此刻重新合并（避免提前 merge 清空移动前的数据）。
+
+        openpyxl 的 merge_cells 会把非左上角单元格替换成空的 MergedCell：
+        若在 insert_rows 之前就按新位置重建合并区，新位置上的原有邻近数据
+        会被提前清空。正确顺序是：先解除合并 → 移动数据 → 再按调整后的
+        范围重建。
+        """
+        ws.merged_cells.ranges.clear()
+
+    @staticmethod
     def _adjust_merged_ranges_for_row_insert(
         ws: Worksheet, insert_row: int
-    ) -> None:
-        """行插入前调整合并区域（Excel 语义）。
+    ) -> List[Tuple[int, int, int, int]]:
+        """计算行插入后的合并区域（Excel 语义；只返回，不改动 worksheet）。
 
         - 完全在插入行上方：不变；
         - 完全在插入行及其下方：整体下移一行；
@@ -155,13 +184,13 @@ class ExcelMerger:
                 new_specs.append(
                     (mr.min_row, mr.min_col, mr.max_row + 1, mr.max_col)
                 )
-        ExcelMerger._rebuild_merged_ranges(ws, new_specs)
+        return new_specs
 
     @staticmethod
     def _adjust_merged_ranges_for_row_delete(
         ws: Worksheet, delete_row: int
-    ) -> None:
-        """行删除前调整合并区域（Excel 语义）。
+    ) -> List[Tuple[int, int, int, int]]:
+        """计算行删除后的合并区域（Excel 语义；只返回，不改动 worksheet）。
 
         - 完全在删除行上方：不变；
         - 完全在删除行下方：整体上移一行；
@@ -183,13 +212,13 @@ class ExcelMerger:
                     new_specs.append(
                         (mr.min_row, mr.min_col, new_max, mr.max_col)
                     )
-        ExcelMerger._rebuild_merged_ranges(ws, new_specs)
+        return new_specs
 
     @staticmethod
     def _adjust_merged_ranges_for_col_insert(
         ws: Worksheet, insert_col: int
-    ) -> None:
-        """列插入前调整合并区域（镜像行插入语义）。"""
+    ) -> List[Tuple[int, int, int, int]]:
+        """计算列插入后的合并区域（镜像行插入语义；只返回，不改动 worksheet）。"""
         new_specs: List[Tuple[int, int, int, int]] = []
         for mr in ws.merged_cells.ranges:
             if mr.max_col < insert_col:
@@ -204,13 +233,13 @@ class ExcelMerger:
                 new_specs.append(
                     (mr.min_row, mr.min_col, mr.max_row, mr.max_col + 1)
                 )
-        ExcelMerger._rebuild_merged_ranges(ws, new_specs)
+        return new_specs
 
     @staticmethod
     def _adjust_merged_ranges_for_col_delete(
         ws: Worksheet, delete_col: int
-    ) -> None:
-        """列删除前调整合并区域（镜像行删除语义）。"""
+    ) -> List[Tuple[int, int, int, int]]:
+        """计算列删除后的合并区域（镜像行删除语义；只返回，不改动 worksheet）。"""
         new_specs: List[Tuple[int, int, int, int]] = []
         for mr in ws.merged_cells.ranges:
             if mr.max_col < delete_col:
@@ -227,7 +256,7 @@ class ExcelMerger:
                     new_specs.append(
                         (mr.min_row, mr.min_col, mr.max_row, new_max)
                     )
-        ExcelMerger._rebuild_merged_ranges(ws, new_specs)
+        return new_specs
 
     @staticmethod
     def _ensure_writable_cell(ws: Worksheet, row: int, col: int):
@@ -275,14 +304,24 @@ class ExcelMerger:
         source: SheetData,
         target: SheetData,
         src_is_right: bool,
-    ) -> None:
+    ) -> dict:
         """把 source 侧独占列插入 target 对应位置（从右往左，避免位置偏移）。
 
         列值按对齐行复制：same/different 行两侧都有数据，复制 source 列值；
         target 独有行留空。合并前先同步列结构，保证随后插入的行不会因
         两侧列结构不同而错位或丢数据。
+
+        返回 aligned_col 索引 -> 插入后 target 实际列索引(0-based) 的映射。
+        列插入会整体右移原列，后续按对齐行插行时必须用这张表，不能直接用
+        对齐索引或插入前的列号。
         """
         aligned_cols = diff_result.aligned_cols
+        # 初始：每个对齐列在 target 中的实际列号（未插入前）
+        target_map = {}
+        for idx, cp in enumerate(aligned_cols):
+            tgt_col = cp.left_col if src_is_right else cp.right_col
+            if tgt_col is not None:
+                target_map[idx] = tgt_col
         row_mapping: List[Tuple[int, int]] = [
             (
                 (p.right_row if src_is_right else p.left_row),
@@ -310,6 +349,12 @@ class ExcelMerger:
             ExcelMerger.insert_column_to_other(
                 source, src_col, target, insert_idx, 0, row_mapping
             )
+            # 插入使该位置及之后的 target 列整体右移一位，同步修正映射
+            for key in list(target_map):
+                if target_map[key] >= insert_idx:
+                    target_map[key] += 1
+            target_map[aligned_idx] = insert_idx
+        return target_map
 
     @staticmethod
     def merge_right_to_left(
@@ -351,7 +396,7 @@ class ExcelMerger:
                 ExcelLoader.copy_cell_style(src_cell, tgt_cell)
 
         # 2. 右侧独占列插入左侧（右覆盖：以右侧列结构为准）
-        ExcelMerger._sync_exclusive_columns(
+        target_map = ExcelMerger._sync_exclusive_columns(
             diff_result, right, left, src_is_right=True
         )
 
@@ -366,12 +411,14 @@ class ExcelMerger:
             if pair.left_row is not None:
                 seen_left_rows += 1
         col_mapping = [
-            (cp.right_col, idx)
+            (cp.right_col, target_map[idx])
             for idx, cp in enumerate(aligned_cols)
             if cp.right_col is not None
         ]
+        # 同一插入位置的连续新增行要按源行号从大到小插入：后插入的行排在最前，
+        # 最终顺序才与源表一致（从小到大插入会把顺序翻转，如 2,3 -> 3,2）。
         for insert_idx, src_row in sorted(
-            inserts, key=lambda x: x[0], reverse=True
+            inserts, key=lambda x: (x[0], x[1]), reverse=True
         ):
             ExcelMerger.insert_row_to_other(
                 right, src_row, left, insert_idx, 0, col_mapping
@@ -417,7 +464,7 @@ class ExcelMerger:
                 ExcelLoader.copy_cell_style(src_cell, tgt_cell)
 
         # 2. 左侧独占列插入右侧（左覆盖：以左侧列结构为准）
-        ExcelMerger._sync_exclusive_columns(
+        target_map = ExcelMerger._sync_exclusive_columns(
             diff_result, left, right, src_is_right=False
         )
 
@@ -431,12 +478,13 @@ class ExcelMerger:
             if pair.right_row is not None:
                 seen_right_rows += 1
         col_mapping = [
-            (cp.left_col, idx)
+            (cp.left_col, target_map[idx])
             for idx, cp in enumerate(aligned_cols)
             if cp.left_col is not None
         ]
+        # 同一插入位置的连续新增行要按源行号从大到小插入（理由同右覆盖）
         for insert_idx, src_row in sorted(
-            inserts, key=lambda x: x[0], reverse=True
+            inserts, key=lambda x: (x[0], x[1]), reverse=True
         ):
             ExcelMerger.insert_row_to_other(
                 left, src_row, right, insert_idx, 0, col_mapping
@@ -458,11 +506,11 @@ class ExcelMerger:
         aligned_cols = diff_result.aligned_cols
 
         # 先同步右侧独占列，再按对齐索引追加整行
-        ExcelMerger._sync_exclusive_columns(
+        target_map = ExcelMerger._sync_exclusive_columns(
             diff_result, right, left, src_is_right=True
         )
         col_mapping = [
-            (cp.right_col, idx)
+            (cp.right_col, target_map[idx])
             for idx, cp in enumerate(aligned_cols)
             if cp.right_col is not None
         ]
@@ -533,16 +581,26 @@ class ExcelMerger:
         - 返回插入行号(1-based)。
         """
         insert_ws_row = target_insert_row_idx + 1  # 0-based -> 1-based
-        # openpyxl 不会同步移动合并区域，先按 Excel 语义调整，再插入行
-        ExcelMerger._adjust_merged_ranges_for_row_insert(
+        # 先解除合并、插入行，再按调整后的范围重建：不能先 merge 到新位置，
+        # 因为 merge_cells 会清空该位置原有的数据（即要后移的邻近行）。
+        new_specs = ExcelMerger._adjust_merged_ranges_for_row_insert(
             target.worksheet, insert_ws_row
         )
+        ExcelMerger._detach_merged_ranges(target.worksheet)
         target.worksheet.insert_rows(insert_ws_row)
+        ExcelMerger._rebuild_merged_ranges(target.worksheet, new_specs)
 
         src_ws_row = source_row_idx + 1
         if col_mapping is not None:
             for src_col, tgt_col in col_mapping:
                 src_cell = source.worksheet.cell(row=src_ws_row, column=src_col + 1)
+                # 插行落入既有合并区域（合并区被扩展）时，空值不应解除该合并：
+                # 否则“插行扩展合并区”会被随后的空单元格复制悄悄拆掉。
+                if isinstance(
+                    target.worksheet.cell(row=insert_ws_row, column=tgt_col + 1),
+                    MergedCell,
+                ) and src_cell.value is None:
+                    continue
                 tgt_cell = ExcelMerger._ensure_writable_cell(
                     target.worksheet, insert_ws_row, tgt_col + 1
                 )
@@ -553,6 +611,11 @@ class ExcelMerger:
             for col in range(max_col):
                 ws_col = col + 1
                 src_cell = source.worksheet.cell(row=src_ws_row, column=ws_col)
+                if isinstance(
+                    target.worksheet.cell(row=insert_ws_row, column=ws_col),
+                    MergedCell,
+                ) and src_cell.value is None:
+                    continue
                 tgt_cell = ExcelMerger._ensure_writable_cell(
                     target.worksheet, insert_ws_row, ws_col
                 )
@@ -586,11 +649,18 @@ class ExcelMerger:
         col_idx: int,
         target: SheetData,
         target_row_idx: int,
+        target_col_idx: Optional[int] = None,
     ) -> None:
-        """逐项手动合并：把 source 单个单元格(0-based row, 0-based col)值与样式复制到 target 对应位置。"""
+        """逐项手动合并：把 source 单个单元格(0-based row, 0-based col)值与样式复制到 target 对应位置。
+
+        target_col_idx 省略时与源列相同（等列序场景）；列重排后源、目标列号
+        不同，调用方必须分别传入两侧真实列号，不能再共用一个索引。
+        """
+        if target_col_idx is None:
+            target_col_idx = col_idx
         src_cell = source.worksheet.cell(row=source_row_idx + 1, column=col_idx + 1)
         tgt_cell = ExcelMerger._ensure_writable_cell(
-            target.worksheet, target_row_idx + 1, col_idx + 1
+            target.worksheet, target_row_idx + 1, target_col_idx + 1
         )
         cached = ExcelMerger._get_cached(source, source_row_idx, col_idx)
         ExcelLoader.copy_cell_value(src_cell, tgt_cell, cached)
@@ -657,11 +727,13 @@ class ExcelMerger:
         - 返回插入列号(1-based)。
         """
         insert_ws_col = target_insert_col_idx + 1  # 0-based -> 1-based
-        # openpyxl 不会同步移动合并区域，先按 Excel 语义调整，再插入列
-        ExcelMerger._adjust_merged_ranges_for_col_insert(
+        # 与插行相同：先快照并解除，移动列后再重建，避免提前清空邻近数据
+        new_specs = ExcelMerger._adjust_merged_ranges_for_col_insert(
             target.worksheet, insert_ws_col
         )
+        ExcelMerger._detach_merged_ranges(target.worksheet)
         target.worksheet.insert_cols(insert_ws_col)
+        ExcelMerger._rebuild_merged_ranges(target.worksheet, new_specs)
 
         src_ws_col = source_col_idx + 1
         if row_mapping is not None:
@@ -710,10 +782,12 @@ class ExcelMerger:
         使两侧行数一致。多个删除按从后往前执行以避免位置偏移。
         """
         del_row = target_row_idx + 1
-        ExcelMerger._adjust_merged_ranges_for_row_delete(
+        new_specs = ExcelMerger._adjust_merged_ranges_for_row_delete(
             target.worksheet, del_row
         )
+        ExcelMerger._detach_merged_ranges(target.worksheet)
         target.worksheet.delete_rows(del_row)
+        ExcelMerger._rebuild_merged_ranges(target.worksheet, new_specs)
 
     @staticmethod
     def delete_column(target: SheetData, target_col_idx: int) -> None:
@@ -723,10 +797,12 @@ class ExcelMerger:
         使两侧列数一致。多个删除按从后往前执行以避免位置偏移。
         """
         del_col = target_col_idx + 1
-        ExcelMerger._adjust_merged_ranges_for_col_delete(
+        new_specs = ExcelMerger._adjust_merged_ranges_for_col_delete(
             target.worksheet, del_col
         )
+        ExcelMerger._detach_merged_ranges(target.worksheet)
         target.worksheet.delete_cols(del_col)
+        ExcelMerger._rebuild_merged_ranges(target.worksheet, new_specs)
 
     @staticmethod
     def _append_row(

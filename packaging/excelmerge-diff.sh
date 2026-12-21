@@ -4,6 +4,14 @@
 # 用于 Git difftool / SourceTree 配置
 # 用法: excelmerge-diff <left-file> <right-file>
 
+# 递归自启动保护：万一解析到的“应用可执行文件”其实是本脚本自身
+# （大小写不敏感文件系统上 excelmerge 与 ExcelMerge 可能是同一个 inode），
+# 直接报错退出，不无限 exec 自己。
+if [ -n "${EXCELMERGE_DIFF_LAUNCHING:-}" ]; then
+    echo "❌ excelmerge-diff 检测到递归启动，已中止" >&2
+    exit 1
+fi
+
 # 获取脚本所在目录
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
@@ -31,8 +39,9 @@ if [ -n "$APP_PATH" ] && [ -d "$APP_PATH" ]; then
 else
     # 回退：尝试直接在脚本同级或上级目录找二进制（开发环境）
     for try_dir in "$SCRIPT_DIR" "$SCRIPT_DIR/../MacOS" "$SCRIPT_DIR/.."; do
-        if [ -x "$try_dir/ExcelMerge" ]; then
+        if [ -x "$try_dir/ExcelMerge" ] && [ ! "$try_dir/ExcelMerge" -ef "$0" ]; then
             cd "$try_dir"
+            export EXCELMERGE_DIFF_LAUNCHING=1
             exec "./ExcelMerge" "$@"
         fi
     done

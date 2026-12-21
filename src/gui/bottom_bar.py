@@ -239,7 +239,9 @@ class BottomBar(QFrame):
     def _create_tab(self, name: str, has_diff: bool) -> SheetTab:
         """创建单个标签并加入容器与索引。"""
         tab = SheetTab(name, has_diff)
-        tab.clicked.connect(lambda checked=False, n=name: self._on_tab_clicked(n))
+        # 不能把创建时的 name 捕获进 lambda：标签改名后 lambda 仍发旧名字，
+        # 点击新标签会去切旧 Sheet。点击时从 sender 反查当前注册名。
+        tab.clicked.connect(self._on_tab_clicked_from_sender)
         tab.double_clicked.connect(self._on_tab_double_clicked)
         tab.close_requested.connect(
             lambda n, others: self.sheet_close_requested.emit(n, others)
@@ -435,6 +437,14 @@ class BottomBar(QFrame):
         因此这里不做乐观高亮。
         """
         self.sheet_activated.emit(name)
+
+    def _on_tab_clicked_from_sender(self, _checked: bool = False) -> None:
+        """信号槽：用 sender 反查标签当前名（rename_tab 后仍准确）。"""
+        sender = self.sender()
+        for current_name, tab in self._tabs.items():
+            if tab is sender:
+                self._on_tab_clicked(current_name)
+                return
 
     def _on_tab_double_clicked(self, name: str) -> None:
         new_name, ok = QInputDialog.getText(

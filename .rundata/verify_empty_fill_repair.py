@@ -33,38 +33,43 @@ def main() -> int:
         print("     或设置环境变量 EXCELMERGE_FILL_FIXTURE=<路径>")
         return 2
     blob_dir = tempfile.mkdtemp(prefix="git-blob-")
-    blob = os.path.join(blob_dir, "007_输赢配置.xlsx")
-    shutil.copy2(src, blob)
-    before = sha(blob)
-
-    print(f"[1] blob 路径: {blob}")
-
     try:
-        raw_load(blob)
-        print("[2] 原始 openpyxl 直读: 意外成功（夹具失效）")
-        return 1
-    except TypeError as exc:
-        print(f"[2] 原始 openpyxl 直读: 复现失败 -> TypeError: {exc}")
+        blob = os.path.join(blob_dir, os.path.basename(src))
+        shutil.copy2(src, blob)
+        before = sha(blob)
 
-    worker = LoadWorkbookWorker(blob)
-    captured = {}
-    worker.loaded.connect(lambda wb, c: captured.update(wb=wb, cached=c))
-    worker.failed.connect(lambda msg: captured.update(error=msg))
-    worker.run()  # 同线程直接跑，等价于后台线程 run()
+        print(f"[1] blob 路径: {blob}")
 
-    if "error" in captured:
-        print(f"[3] 走 ExcelMerge 加载路径: 仍然失败 -> {captured['error']}")
-        return 1
+        try:
+            raw_load(blob)
+            print("[2] 原始 openpyxl 直读: 意外成功（夹具失效）")
+            return 1
+        except TypeError as exc:
+            print(f"[2] 原始 openpyxl 直读: 复现失败 -> TypeError: {exc}")
 
-    wb = captured["wb"]
-    print(f"[3] 走 ExcelMerge 加载路径: 成功，{len(wb.sheetnames)} 个 Sheet -> {wb.sheetnames}")
-    ws = wb["波动策略"]
-    print(f"[4] 数据可读性抽查 波动策略!A1:C1 = "
-          f"{[ws.cell(row=1, column=c).value for c in (1, 2, 3)]}")
+        worker = LoadWorkbookWorker(blob)
+        captured = {}
+        worker.loaded.connect(lambda wb, c: captured.update(wb=wb, cached=c))
+        worker.failed.connect(lambda msg: captured.update(error=msg))
+        worker.run()  # 同线程直接跑，等价于后台线程 run()
 
-    same = sha(blob) == before
-    print(f"[5] 待比对 blob 未被改动: {same}")
-    return 0 if same else 1
+        if "error" in captured:
+            print(f"[3] 走 ExcelMerge 加载路径: 仍然失败 -> {captured['error']}")
+            return 1
+
+        wb = captured["wb"]
+        print(f"[3] 走 ExcelMerge 加载路径: 成功，{len(wb.sheetnames)} 个 Sheet -> {wb.sheetnames}")
+        # 真实业务文件有“波动策略”表；通用夹具可能只有默认首表
+        sheet_name = "波动策略" if "波动策略" in wb.sheetnames else wb.sheetnames[0]
+        ws = wb[sheet_name]
+        print(f"[4] 数据可读性抽查 {sheet_name}!A1:C1 = "
+              f"{[[ws.cell(row=1, column=c).value for c in (1, 2, 3)]]}")
+
+        same = sha(blob) == before
+        print(f"[5] 待比对 blob 未被改动: {same}")
+        return 0 if same else 1
+    finally:
+        shutil.rmtree(blob_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

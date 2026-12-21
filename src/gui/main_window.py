@@ -104,6 +104,7 @@ class MainWindow(QMainWindow):
         self.show_row_numbers: bool = True
         self._sync_scroll_blocked: bool = False  # 同步滚动防递归守卫
         self._current_diff_pos: int = -1  # 差异导航游标（指向 diff_row_indices）
+        self._current_col_diff_pos: int = -1  # 仅列结构差异时的列导航游标
         self._pending_status: str = ""  # 比较结束后要显示的状态（如 Sheet 差异定位结果）
         self._compare_worker: Optional[CompareWorker] = None  # 比较后台线程
         self._sheet_summary_worker: Optional[SheetDiffSummaryWorker] = None  # 全sheet差异预计算线程
@@ -111,6 +112,9 @@ class MainWindow(QMainWindow):
         self._pending_load: Optional[tuple] = None  # 加载在途时排队的 (side, path) 请求
         self._reload_worker: Optional[ReloadWorkbookWorker] = None  # 保存后后台重载线程
         self._save_worker: Optional[SaveWorker] = None  # 手动保存后台线程
+        # 所有启动过的后台线程的强引用集合：新任务可替换单项指针，但退出前
+        # 必须等待包括被替换的旧任务在内的全部线程结束（否则 QThread 被销毁报错）。
+        self._active_workers: set = set()
         self._merge_target: Optional[str] = None  # 外部合并工具模式下，须写回的真实工作区文件路径
         self._merge_target_side: Optional[str] = None  # 合并输出绑定的当前侧（交换后跟随）
         self._merge_input_paths: set = set()  # 外部合并会话的两个输入文件
@@ -710,6 +714,7 @@ class MainWindow(QMainWindow):
         self._load_worker.failed.connect(
             lambda err, p=path: self._on_workbook_load_failed(p, err)
         )
+        self._track_worker(self._load_worker)
         self._load_worker.start()
 
     def _finish_load_worker(self) -> None:
@@ -721,6 +726,11 @@ class MainWindow(QMainWindow):
             self.load_file(*pending)   # 内部会再次禁用窗口，链式完成排队请求
             return
         self.setEnabled(True)
+
+    def _track_worker(self, worker) -> None:
+        """登记活动后台线程；线程 finished 后自动移除引用。"""
+        self._active_workers.add(worker)
+        worker.finished.connect(lambda w=worker: self._active_workers.discard(w))
 
     def _on_workbook_load_failed(self, path: str, err: str) -> None:
         """后台加载失败：与同步路径相同的错误弹窗与提示。"""
@@ -769,10 +779,12 @@ class MainWindow(QMainWindow):
             self._on_sheet_changed(side)
 
         self.update_status(f"已加载 {side} 侧: {os.path.basename(path)}")
-        # 成功加载了不属于当前外部合并会话的新文件 → 解除 $MERGED 写回绑定，
-        # 防止之后把另一组工作簿的结果写回上一次的合并输出。
+        # 只有替换“待写回 $MERGED 的那一侧工作簿”才解除输出绑定：
+        # 仅替换另一侧参考文件时，先前仍待保存的合并结果继续指向 $MERGED，
+        # 不能被悄悄改写成覆盖左输入（$LOCAL）。取消换文件不会走到这里。
         if (
             self._merge_target is not None
+            and side == self._merge_target_side
             and os.path.realpath(path) not in self._merge_input_paths
         ):
             self._merge_target = None
@@ -913,22 +925,26 @@ class MainWindow(QMainWindow):
         elif btn == QMessageBox.Discard:
             # 丢弃修改：从磁盘重载，恢复到上次保存的状态
             for s in dirty_sides:
-                self._reload_workbook(s)
+                if not self._reload_workbook(s):
+                    # 重载失败：原内存修改仍在，必须中止切换，不能把被
+                    # “丢弃”的旧数据带入后续保存
+                    return False
         return True
 
-    def _reload_workbook(self, side: str) -> None:
+    def _reload_workbook(self, side: str) -> bool:
         """从磁盘重新加载指定侧工作簿（用于保存后或丢弃修改后恢复最新数据）。
 
-        重载成功后统一走 _apply_reloaded_workbook 完成状态更新与刷新。
+        重载成功后统一走 _apply_reloaded_workbook 完成状态更新与刷新；
+        失败时返回 False（调用方必须中止切换，保留原内存状态）。
         """
         path = self.left_path if side == "left" else self.right_path
         if not path:
-            return
+            return False
         try:
             wb = ExcelLoader.load_workbook(path)
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "重载失败", f"重新加载文件失败:\n{path}\n\n{exc}")
-            return
+            return False
         wb_cached = None
         try:
             if ExcelLoader.has_formula_cells(wb):
@@ -937,6 +953,7 @@ class MainWindow(QMainWindow):
             wb_cached = None
 
         self._apply_reloaded_workbook(side, wb, wb_cached)
+        return True
 
     def _apply_reloaded_workbook(self, side: str, wb, wb_cached) -> None:
         """重载成功后的统一收尾（同步 / 后台路径共用）。
@@ -986,9 +1003,12 @@ class MainWindow(QMainWindow):
         对侧只有两种时机被对齐到同一 Sheet：打开/替换文件，以及点击底部
         标签栏（见 _align_sheets_after_load 与 _switch_to_sheet）。
         """
+        combo = self.left_sheet_combo if side == "left" else self.right_sheet_combo
+        # 保存/丢弃的收尾会重载并按下拉“当前值”恢复旧表，必须先把用户请求的
+        # 目标表名记下来，确认完成后仍切到请求的表（取消/失败才回退）。
+        requested_name = combo.currentText()
         if not self._check_unsaved_before_switch((side,)):
             # 用户取消：恢复下拉到当前 sheet
-            combo = self.left_sheet_combo if side == "left" else self.right_sheet_combo
             cur = self.left_sheet_name if side == "left" else self.right_sheet_name
             idx = combo.findText(cur)
             if idx >= 0:
@@ -996,10 +1016,16 @@ class MainWindow(QMainWindow):
                 combo.setCurrentIndex(idx)
                 combo.blockSignals(False)
             return
-        combo = self.left_sheet_combo if side == "left" else self.right_sheet_combo
         if combo.count() == 0:
             return
-        name = combo.currentText()
+        name = requested_name
+        idx = combo.findText(name)
+        if idx >= 0 and combo.currentText() != name:
+            combo.blockSignals(True)
+            combo.setCurrentIndex(idx)
+            combo.blockSignals(False)
+        if not name:
+            name = combo.currentText()
         if not name:
             return
         if not self._load_sheet_data(side, name):
@@ -1337,6 +1363,7 @@ class MainWindow(QMainWindow):
         if self.left_sheet_data is None and self.right_sheet_data is None:
             self.diff_result = None
             self._current_diff_pos = -1
+            self._current_col_diff_pos = -1
             self._update_stat_labels()
             self._render_diffs()
             self._flush_pending_status()
@@ -1349,6 +1376,7 @@ class MainWindow(QMainWindow):
                 self.progress_bar.hide()
             self.diff_result = self._build_missing_sheet_diff()
             self._current_diff_pos = -1
+            self._current_col_diff_pos = -1
             self._refresh_tables()
             self._update_stat_labels()
             self._render_diffs()
@@ -1375,6 +1403,7 @@ class MainWindow(QMainWindow):
         self._compare_worker.finished_ok.connect(self._on_compare_finished)
         # 线程结束后清理对象
         self._compare_worker.finished.connect(self._compare_worker.deleteLater)
+        self._track_worker(self._compare_worker)
         self._compare_worker.start()
 
     def _build_missing_sheet_diff(self) -> DiffResult:
@@ -1435,6 +1464,7 @@ class MainWindow(QMainWindow):
             return
         self.diff_result = result
         self._current_diff_pos = -1
+        self._current_col_diff_pos = -1
         # 重新渲染为对齐行布局，再叠加差异标识
         self._refresh_tables()
         self._update_stat_labels()
@@ -1770,6 +1800,11 @@ class MainWindow(QMainWindow):
         if not self._dirty[side]:
             self.update_status(f"{side_label}无未保存更改")
             return
+        conflict = self._shared_save_target_message(side)
+        if conflict:
+            QMessageBox.warning(self, "保存冲突", conflict)
+            self.update_status(conflict)
+            return
         if self._save_worker is not None and self._save_worker.isRunning():
             self.update_status("正在保存，请稍候...")
             return
@@ -1813,6 +1848,7 @@ class MainWindow(QMainWindow):
 
         self._save_worker.saved.connect(_on_saved)
         self._save_worker.failed.connect(_on_failed)
+        self._track_worker(self._save_worker)
         self._save_worker.start()
 
     def _save_target_path(self, side: str) -> Optional[str]:
@@ -1829,6 +1865,31 @@ class MainWindow(QMainWindow):
         if self._merge_target and side == self._merge_target_side:
             return self._merge_target
         return os.path.realpath(raw_path)
+
+    def _shared_save_target_message(self, side: str) -> Optional[str]:
+        """两侧最终写入同一文件（含符号链接、外部输出与输入重合）时返回提示。
+
+        两个独立 Workbook 依次覆盖同一文件时，后写的会覆盖前写的修改。
+        写入前先检测并阻止，保留两侧未保存状态（可另存）。
+        """
+        other = "right" if side == "left" else "left"
+        other_wb = self.right_wb if other == "right" else self.left_wb
+        if other_wb is None:
+            return None
+        mine = self._save_target_path(side)
+        theirs = self._save_target_path(other)
+        if not mine or not theirs:
+            return None
+        try:
+            same = os.path.samefile(mine, theirs)
+        except OSError:
+            same = os.path.realpath(mine) == os.path.realpath(theirs)
+        if not same:
+            return None
+        return (
+            "左右两侧指向同一个文件（或同一文件的符号链接）："
+            "两份工作簿会互相覆盖对方的修改。请先另存其中一侧，再保存。"
+        )
 
     def _save_side(self, side: str, quiet: bool = False) -> Tuple[bool, str]:
         """保存指定侧工作簿到原路径。
@@ -1858,6 +1919,11 @@ class MainWindow(QMainWindow):
                 self.update_status(msg)
             return True, msg
 
+        conflict = self._shared_save_target_message(side)
+        if conflict:
+            QMessageBox.warning(self, "保存冲突", conflict)
+            return False, conflict
+
         # FR-05-03：保存前自动备份原文件（仅当有未保存修改且尚未备份时）
         self._backup_if_needed(side)
         try:
@@ -1884,7 +1950,8 @@ class MainWindow(QMainWindow):
         # 这样后续切换 sheet 时，即使 _dirty 为 False 不再重载，数据也是最新的
         if quiet:
             # quiet 路径（切换前的保存确认）：调用方紧接着就用新 wb，必须同步重载
-            self._reload_workbook(side)
+            if not self._reload_workbook(side):
+                return False, f"{side_label}已保存，但重新加载失败"
         else:
             # 手动保存路径：后台重载，期间禁用窗口防竞态，结果与同步一致且 UI 不冻结
             self._reload_workbook_async(side)
@@ -1919,6 +1986,7 @@ class MainWindow(QMainWindow):
 
         self._reload_worker.reloaded.connect(_on_reloaded)
         self._reload_worker.failed.connect(_on_reload_failed)
+        self._track_worker(self._reload_worker)
         self._reload_worker.start()
 
     def save_as(self) -> None:
@@ -2112,7 +2180,7 @@ class MainWindow(QMainWindow):
         indices = self.diff_result.diff_row_indices if self.diff_result else []
         if not indices:
             if self.diff_result is not None and self.diff_result.has_differences():
-                self._goto_column_only_diff()
+                self._goto_column_only_diff(1)
                 return
             self.update_status("无差异")
             return
@@ -2124,7 +2192,7 @@ class MainWindow(QMainWindow):
         indices = self.diff_result.diff_row_indices if self.diff_result else []
         if not indices:
             if self.diff_result is not None and self.diff_result.has_differences():
-                self._goto_column_only_diff()
+                self._goto_column_only_diff(-1)
                 return
             self.update_status("无差异")
             return
@@ -2134,23 +2202,33 @@ class MainWindow(QMainWindow):
             self._current_diff_pos -= 1
         self._goto_diff(indices[self._current_diff_pos], len(indices))
 
-    def _goto_column_only_diff(self) -> bool:
-        """当前只有列结构差异时，定位到第一个独占列的表头单元格。"""
+    def _goto_column_only_diff(self, step: int = 1) -> bool:
+        """当前只有列结构差异时，按步长在独占列表头之间循环定位。"""
         if self.diff_result is None:
             return False
-        for col, cp in enumerate(self.diff_result.aligned_cols):
-            if cp.status == "same":
-                continue
-            for table in (self.left_table, self.right_table):
-                if col < table.columnCount() and table.rowCount() > 0:
-                    table.setCurrentCell(0, col)
-                    item = table.item(0, col)
-                    if item is not None:
-                        table.scrollToItem(item)
-            kind = "左增" if cp.status == "left_only" else "右增"
-            self.update_status(f"列差异: {kind} {cp.label or '（无标题）'}")
-            return True
-        return False
+        cols = [
+            i for i, cp in enumerate(self.diff_result.aligned_cols)
+            if cp.status != "same"
+        ]
+        if not cols:
+            return False
+        self._current_col_diff_pos = (
+            self._current_col_diff_pos + step
+        ) % len(cols)
+        col = cols[self._current_col_diff_pos]
+        cp = self.diff_result.aligned_cols[col]
+        for table in (self.left_table, self.right_table):
+            if col < table.columnCount() and table.rowCount() > 0:
+                table.setCurrentCell(0, col)
+                item = table.item(0, col)
+                if item is not None:
+                    table.scrollToItem(item)
+        kind = "左增" if cp.status == "left_only" else "右增"
+        self.update_status(
+            f"列差异 {self._current_col_diff_pos + 1}/{len(cols)}: "
+            f"{kind} {cp.label or '（无标题）'}"
+        )
+        return True
 
     def _goto_diff(self, target_row: int, total: int) -> None:
         """选中并滚动两侧表格至该差异行的差异单元格，更新状态栏。"""
@@ -2448,6 +2526,7 @@ class MainWindow(QMainWindow):
         """整表新增/删除后同步底部标签、表格视图与差异结果。"""
         self.diff_result = None
         self._current_diff_pos = -1
+        self._current_col_diff_pos = -1
         self._update_birds_eye()
         self._refresh_bottom_bar_sheets()
         self._refresh_tables()
@@ -2816,6 +2895,7 @@ class MainWindow(QMainWindow):
         delete_tasks = [t for t in tasks if t[5] == "delete"]
 
         failures = 0
+        successes = 0
         last_exc: Optional[Exception] = None
 
         # 先执行覆盖（不改变行数，位置稳定）
@@ -2824,6 +2904,7 @@ class MainWindow(QMainWindow):
                 ExcelMerger.copy_row_to_other(
                     source, src_idx, target, tgt_idx, 0, col_mapping
                 )
+                successes += 1
             except Exception as exc:  # noqa: BLE001
                 failures += 1
                 last_exc = exc
@@ -2848,8 +2929,14 @@ class MainWindow(QMainWindow):
             except Exception as exc:  # noqa: BLE001
                 failures += 1
                 last_exc = exc
+            else:
+                successes += 1
 
         if failures:
+            if successes:
+                # 部分行已经真实改动了工作簿：必须刷新界面并标记未保存，
+                # 不能把“部分成功”显示成什么都没发生
+                self._post_merge(side)
             QMessageBox.critical(
                 self, "复制失败", f"复制行失败 ({failures}/{len(tasks)}):\n{last_exc}"
             )
@@ -2993,6 +3080,7 @@ class MainWindow(QMainWindow):
         delete_tasks = [t for t in tasks if t[5] == "delete"]
 
         failures = 0
+        successes = 0
         last_exc: Optional[Exception] = None
 
         # 先执行覆盖（不改变列数，位置稳定）
@@ -3001,6 +3089,7 @@ class MainWindow(QMainWindow):
                 ExcelMerger.copy_column_to_other(
                     source, src_col, target, tgt_col, 0, row_mapping
                 )
+                successes += 1
             except Exception as exc:  # noqa: BLE001
                 failures += 1
                 last_exc = exc
@@ -3022,8 +3111,12 @@ class MainWindow(QMainWindow):
             except Exception as exc:  # noqa: BLE001
                 failures += 1
                 last_exc = exc
+            else:
+                successes += 1
 
         if failures:
+            if successes:
+                self._post_merge(side)  # 如实显示已生效的部分修改
             QMessageBox.critical(
                 self, "复制失败", f"复制列失败 ({failures}/{len(tasks)}):\n{last_exc}"
             )
@@ -3108,6 +3201,8 @@ class MainWindow(QMainWindow):
                 last_exc = exc
 
         if failures:
+            if success:
+                self._post_merge(side)  # 部分单元格已生效：刷新显示并标脏
             QMessageBox.critical(
                 self, "复制失败", f"复制单元格失败 ({failures}):\n{last_exc}"
             )
@@ -3486,28 +3581,109 @@ class MainWindow(QMainWindow):
         """底部标签点击 → 切换两侧到同一 Sheet。"""
         self._switch_to_sheet(name)
 
+    @staticmethod
+    def _rewrite_sheet_references(wb, old_name: str, new_name: str) -> None:
+        """把工作簿内公式（及已命名表达式）中的 old_name! 引用改名为 new_name!。"""
+        import re
+
+        from openpyxl.formula.tokenizer import Tokenizer
+
+        prefix_re = re.compile(
+            r"(?:'(?:[^']|'')+'|[^\s'!,:()+\-*/^&=<>%]+)!"
+        )
+
+        def _change(text: str) -> str:
+            if not isinstance(text, str) or "!" not in text:
+                return text
+            try:
+                tokenizer = Tokenizer(text)
+            except Exception:  # noqa: BLE001
+                return text
+            changed = False
+
+            def _replace(match):
+                nonlocal changed
+                raw = match.group(0)[:-1]
+                name = (
+                    raw[1:-1].replace("''", "'")
+                    if len(raw) >= 2 and raw.startswith("'") and raw.endswith("'")
+                    else raw
+                )
+                if name != old_name:
+                    return match.group(0)
+                changed = True
+                return "'" + new_name.replace("'", "''") + "'!"
+
+            parts = []
+            for token in tokenizer.items:
+                value = token.value
+                if (
+                    token.type == "OPERAND"
+                    and token.subtype == "RANGE"
+                    and "!" in value
+                ):
+                    value = prefix_re.sub(_replace, value)
+                parts.append(value)
+            return "=" + "".join(parts) if changed else text
+
+        for ws in wb.worksheets:
+            for _r, _c, cell in ExcelLoader._iter_cells(ws):
+                value = cell.value
+                text = getattr(value, "text", None)
+                if text is not None:
+                    new_text = _change(text)
+                    if new_text != text:
+                        cell.value = new_text
+                elif isinstance(value, str) and value.startswith("="):
+                    new_text = _change(value)
+                    if new_text != value:
+                        cell.value = new_text
+        # 工作表名变了，引用它的公式缓存也不再可信
+        ExcelLoader.invalidate_cached_values(wb)
+
     def _on_tab_sheet_renamed(self, old_name: str, new_name: str) -> None:
-        """底部标签双击重命名 → 同步到两侧 workbook 与下拉。"""
-        renamed_left = False
-        renamed_right = False
+        """底部标签双击重命名 → 校验并同步到两侧 workbook、下拉与公式引用。
 
-        # 左侧 workbook
-        if self.left_wb is not None and old_name in self.left_wb.sheetnames:
+        先尝试在所有含旧表的 workbook 上改名；任何一侧失败都回滚已改的
+        workbook 并保持界面原样（标签栏此时尚未改名）。
+        """
+        if not new_name or new_name == old_name:
+            return
+        targets = [
+            wb for wb in (self.left_wb, self.right_wb)
+            if wb is not None and old_name in wb.sheetnames
+        ]
+        if not targets:
+            return
+
+        renamed = []
+        error = None
+        for wb in targets:
             try:
-                self.left_wb[old_name].title = new_name
-                renamed_left = True
+                wb[old_name].title = new_name
+                if new_name not in wb.sheetnames:
+                    raise ValueError("工作簿未接受新表名")
+                renamed.append(wb)
             except Exception as exc:  # noqa: BLE001
-                QMessageBox.warning(self, "重命名失败", f"左侧重命名失败:\n{exc}")
+                error = exc
+                break
+        if error is not None:
+            for wb in renamed:
+                try:
+                    wb[new_name].title = old_name
+                except Exception:  # noqa: BLE001
+                    pass
+            QMessageBox.warning(self, "重命名失败", f"重命名失败:\n{error}")
+            return
 
-        # 右侧 workbook
-        if self.right_wb is not None and old_name in self.right_wb.sheetnames:
+        # 所有 workbook 改成功，再提交标签栏、下拉和引用（含公式引用）
+        self.bottom_bar.rename_tab(old_name, new_name)
+        for wb in targets:
             try:
-                self.right_wb[old_name].title = new_name
-                renamed_right = True
-            except Exception as exc:  # noqa: BLE001
-                QMessageBox.warning(self, "重命名失败", f"右侧重命名失败:\n{exc}")
+                self._rewrite_sheet_references(wb, old_name, new_name)
+            except Exception:  # noqa: BLE001 — 引用改写失败不应让改名半途中断
+                pass
 
-        # 更新下拉
         for combo in (self.left_sheet_combo, self.right_sheet_combo):
             idx = combo.findText(old_name)
             if idx >= 0:
@@ -3515,17 +3691,16 @@ class MainWindow(QMainWindow):
                 combo.setItemText(idx, new_name)
                 combo.blockSignals(False)
 
-        # 更新当前 sheet 名状态
+        renamed_left = self.left_wb in targets
+        renamed_right = self.right_wb in targets
         if self.left_sheet_name == old_name and renamed_left:
             self.left_sheet_name = new_name
         if self.right_sheet_name == old_name and renamed_right:
             self.right_sheet_name = new_name
 
-        # 更新差异摘要缓存中的键
         if old_name in self._sheet_diff_summary:
             self._sheet_diff_summary[new_name] = self._sheet_diff_summary.pop(old_name)
 
-        # 标记脏状态（重命名未保存到文件）：实际被改动的侧标记为脏
         if renamed_left:
             self._dirty["left"] = True
             self._backup_done["left"] = False
@@ -3601,6 +3776,7 @@ class MainWindow(QMainWindow):
         )
         self._sheet_summary_worker.sheet_result.connect(self._on_sheet_summary_result)
         self._sheet_summary_worker.finished_ok.connect(self._on_sheet_summary_finished)
+        self._track_worker(self._sheet_summary_worker)
         self._sheet_summary_worker.start()
 
     def _on_sheet_summary_result(self, name: str, has_diff: bool) -> None:
@@ -3715,13 +3891,25 @@ class MainWindow(QMainWindow):
 
     def _stop_workers_for_quit(self) -> None:
         """退出前停止并等待后台线程，避免 QThread 随进程销毁而崩溃。"""
-        for worker in (
+        workers = list(self._active_workers) + [
+            worker for worker in (
             self._compare_worker,
             self._sheet_summary_worker,
             self._load_worker,
             self._reload_worker,
             self._save_worker,
-        ):
-            if worker is not None and worker.isRunning():
-                worker.requestInterruption()
-                worker.wait()
+            ) if worker is not None
+        ]
+        seen = set()
+        for worker in workers:
+            if id(worker) in seen:
+                continue
+            seen.add(id(worker))
+            try:
+                if worker.isRunning():
+                    worker.requestInterruption()
+                    worker.wait()
+            except RuntimeError:
+                # Qt 对象已被销毁：已不是活动线程
+                pass
+        self._active_workers.clear()

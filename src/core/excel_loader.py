@@ -52,6 +52,10 @@ class SheetData:
       None 表示无缓存值（如合并后重新提取、或非公式场景），此时比较器仅比较公式。
     - merged_ranges: 合并单元格区域列表，元素为 (min_row, min_col, max_row, max_col)，1 索引
     - header_labels: 列标签，如 ["A","B","C",...]，长度等于 max_col
+    - cached_known: 与 cached_values 同形的布尔表，True 表示该格确有缓存结果；
+      用来区分“没有缓存结果”和“缓存结果就是空字符串”，避免把未知当差异。
+    - value_types: 与 values 同形的 openpyxl data_type 表（f/s/n/b/e/...），
+      用来区分文本 "=1+1" 与真正的公式 =1+1。
     """
 
     worksheet: Worksheet
@@ -61,6 +65,8 @@ class SheetData:
     cached_values: Optional[List[List[str]]] = None
     merged_ranges: List[Tuple[int, int, int, int]] = field(default_factory=list)
     header_labels: List[str] = field(default_factory=list)
+    cached_known: Optional[List[List[bool]]] = None
+    value_types: Optional[List[List[str]]] = None
 
 
 class ExcelLoader:
@@ -342,6 +348,17 @@ class ExcelLoader:
                 header_labels=[],
             )
 
+        value_types: List[List[str]] = [
+            ["" for _ in range(max_col)] for _ in range(max_row)
+        ]
+        for row, col, cell in ExcelLoader._iter_cells(ws):
+            if (
+                1 <= row <= max_row
+                and 1 <= col <= max_col
+                and cell.value is not None
+            ):
+                value_types[row - 1][col - 1] = getattr(cell, "data_type", "") or ""
+
         # 合并单元格：用左上角值填充区域内所有单元格，保证比较时一致
         for mr in ws.merged_cells.ranges:
             min_r, min_c = mr.min_row, mr.min_col
@@ -350,13 +367,16 @@ class ExcelLoader:
             if not (1 <= min_r <= max_row and 1 <= min_c <= max_col):
                 continue
             top_value = values[min_r - 1][min_c - 1]
+            top_type = value_types[min_r - 1][min_c - 1]
             for r in range(min_r, max_r + 1):
                 for c in range(min_c, max_c + 1):
                     if 1 <= r <= max_row and 1 <= c <= max_col:
                         values[r - 1][c - 1] = top_value
+                        value_types[r - 1][c - 1] = top_type
 
         # 缓存计算值（data_only=True 副本）：用于检测"公式相同但计算值不同"
         cached_values: Optional[List[List[str]]] = None
+        cached_known: Optional[List[List[bool]]] = None
         if cached_ws is not None:
             _, _, cached_grid = ExcelLoader._build_value_grid(cached_ws)
             # 对齐到主表尺寸（cached 副本可能因缓存值为空而尺寸略小）
@@ -371,6 +391,16 @@ class ExcelLoader:
                 for r in range(copy_r):
                     # 行级切片拷贝，比逐格赋值快
                     cached_values[r][:copy_c] = cached_grid[r][:copy_c]
+            cached_known = [
+                [False for _ in range(max_col)] for _ in range(max_row)
+            ]
+            for row, col, cell in ExcelLoader._iter_cells(cached_ws):
+                if (
+                    1 <= row <= max_row
+                    and 1 <= col <= max_col
+                    and cell.value is not None
+                ):
+                    cached_known[row - 1][col - 1] = True
             # 合并单元格同样用左上角缓存值填充
             for mr in cached_ws.merged_cells.ranges:
                 min_r, min_c = mr.min_row, mr.min_col
@@ -378,10 +408,12 @@ class ExcelLoader:
                 if not (1 <= min_r <= max_row and 1 <= min_c <= max_col):
                     continue
                 top_value = cached_values[min_r - 1][min_c - 1]
+                top_known = cached_known[min_r - 1][min_c - 1]
                 for r in range(min_r, max_r + 1):
                     for c in range(min_c, max_c + 1):
                         if 1 <= r <= max_row and 1 <= c <= max_col:
                             cached_values[r - 1][c - 1] = top_value
+                            cached_known[r - 1][c - 1] = top_known
 
         header_labels = [get_column_letter(i) for i in range(1, max_col + 1)]
 
@@ -393,6 +425,8 @@ class ExcelLoader:
             cached_values=cached_values,
             merged_ranges=merged_ranges,
             header_labels=header_labels,
+            cached_known=cached_known,
+            value_types=value_types,
         )
 
     @staticmethod
@@ -461,11 +495,9 @@ class ExcelLoader:
         else:
             tgt_cell.value = value
             # 源为普通文本且恰好以 "=" 开头时，openpyxl 赋值会自动判成公式。
-            # 按源单元格 data_type 纠正回文本（OOXML: t="s"），避免篡改语义。
-            if (
-                isinstance(value, str)
-                and getattr(src_cell, "data_type", None) != "f"
-            ):
+            # 只对“真正的文本”纠正回 t="s"：错误值 #N/A 等类型为 e 的字符串
+            # 不能被改成文本（否则错误语义丢失）。
+            if isinstance(value, str) and getattr(src_cell, "data_type", None) == "s":
                 tgt_cell.data_type = "s"
 
         # 任何单元格值写入都意味着公式/输入可能变了，旧计算结果不再可信
@@ -611,7 +643,9 @@ class ExcelLoader:
                     if ExcelLoader._is_formula_cell(cell):
                         try:
                             cached_cell = cached_ws[cell.coordinate]
-                            entry = ExcelLoader._cached_entry_from_cell(cached_cell)
+                            entry = ExcelLoader._cached_entry_from_cell(
+                                cached_cell, getattr(wb, "epoch", None)
+                            )
                             if entry is not None:
                                 sheet_values[cell.coordinate] = entry
                         except Exception:
@@ -638,7 +672,9 @@ class ExcelLoader:
         return result
 
     @staticmethod
-    def _cached_entry_from_cell(cached_cell) -> Optional[Tuple[str, str]]:
+    def _cached_entry_from_cell(
+        cached_cell, epoch=None
+    ) -> Optional[Tuple[str, str]]:
         """把 data_only 工作簿中的缓存结果转成 (文字, OOXML 类型标记)。"""
         value = cached_cell.value
         if value is None:
@@ -655,7 +691,10 @@ class ExcelLoader:
         try:
             from openpyxl.utils.datetime import to_excel
 
-            return (str(to_excel(value)), "n")
+            # 1904 日期系统（macOS 旧工作簿）必须使用工作簿自己的 epoch，
+            # 否则日期序列值会按 1900 日历换算，差 1462 天。
+            serial = to_excel(value, epoch) if epoch is not None else to_excel(value)
+            return (str(serial), "n")
         except Exception:  # noqa: BLE001
             return (ExcelLoader._stringify(value), "str")
 

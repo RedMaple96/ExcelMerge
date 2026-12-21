@@ -197,12 +197,16 @@ class ExcelComparator:
                 left.values, right.values, aligned_cols, same_col_info,
                 ignore_set, append_pair,
                 left.cached_values, right.cached_values,
+                left.value_types, right.value_types,
+                left.cached_known, right.cached_known,
             )
         else:
             ExcelComparator._align_by_key(
                 left.values, right.values, key_cols, aligned_cols,
                 same_col_info, ignore_set, append_pair,
                 left.cached_values, right.cached_values,
+                left.value_types, right.value_types,
+                left.cached_known, right.cached_known,
             )
 
         return DiffResult(
@@ -303,6 +307,30 @@ class ExcelComparator:
 
         # LCS 完全无匹配 → 退化为位置配对
         match_count = sum(1 for item in raw if item[0] == "match")
+
+        # 列数不等时不能只看 LCS：列既重排又增删时，LCS 可能选出一组
+        # “碰巧保序”的错误配对（同名同义列会被拆成两份）。先把两侧
+        # 各自唯一的同名列优先配掉；若这样配得更多，就用它构建列对。
+        if n_left > 0 and n_right > 0 and match_count < min(n_left, n_right):
+            lcount = Counter(left_names)
+            rcount = Counter(right_names)
+            rpos = {
+                name: ri for ri, name in enumerate(right_names)
+                if name and rcount[name] == 1
+            }
+            unique_pairs: List[Tuple[int, int]] = []
+            for li, name in enumerate(left_names):
+                if (
+                    name
+                    and lcount[name] == 1
+                    and name in rpos
+                ):
+                    unique_pairs.append((li, rpos[name]))
+            if len(unique_pairs) > match_count:
+                return ExcelComparator._build_col_pairs_from_matching(
+                    unique_pairs, left_names, right_names
+                )
+
         if match_count == 0 and n_left > 0 and n_right > 0:
             common = min(n_left, n_right)
             aligned_cols: List[ColPair] = []
@@ -741,6 +769,10 @@ class ExcelComparator:
         append_pair: Callable,
         left_cached: Optional[List[List[str]]] = None,
         right_cached: Optional[List[List[str]]] = None,
+        left_types: Optional[List[List[str]]] = None,
+        right_types: Optional[List[List[str]]] = None,
+        left_known: Optional[List[List[bool]]] = None,
+        right_known: Optional[List[List[bool]]] = None,
     ) -> None:
         """默认顺序对齐：基于行内容签名（same 列的值）的 LCS + 间隙配对。
 
@@ -760,6 +792,10 @@ class ExcelComparator:
                     left_values[i], right_values[i], cmp_spec,
                     left_cached[i] if left_cached else None,
                     right_cached[i] if right_cached else None,
+                    left_types[i] if left_types else None,
+                    right_types[i] if right_types else None,
+                    left_known[i] if left_known else None,
+                    right_known[i] if right_known else None,
                 )
                 append_pair(
                     i, i, "same" if equal else "different",
@@ -787,6 +823,10 @@ class ExcelComparator:
                     left_values[li], right_values[ri], cmp_spec,
                     left_cached[li] if left_cached else None,
                     right_cached[ri] if right_cached else None,
+                    left_types[li] if left_types else None,
+                    right_types[ri] if right_types else None,
+                    left_known[li] if left_known else None,
+                    right_known[ri] if right_known else None,
                 )
                 append_pair(
                     li, ri, "same" if equal else "different",
@@ -810,6 +850,10 @@ class ExcelComparator:
                         left_values[li], right_values[ri], cmp_spec,
                         left_cached[li] if left_cached else None,
                         right_cached[ri] if right_cached else None,
+                        left_types[li] if left_types else None,
+                        right_types[ri] if right_types else None,
+                        left_known[li] if left_known else None,
+                        right_known[ri] if right_known else None,
                     )
                     append_pair(
                         li, ri, "same" if equal else "different",
@@ -831,6 +875,10 @@ class ExcelComparator:
         append_pair: Callable,
         left_cached: Optional[List[List[str]]] = None,
         right_cached: Optional[List[List[str]]] = None,
+        left_types: Optional[List[List[str]]] = None,
+        right_types: Optional[List[List[str]]] = None,
+        left_known: Optional[List[List[bool]]] = None,
+        right_known: Optional[List[List[bool]]] = None,
     ) -> None:
         """关键列对齐：按 key 配对（首次未消费优先）+ right_only 按原始位置插入。
 
@@ -898,6 +946,10 @@ class ExcelComparator:
                     left_values[li], right_values[ri], cmp_spec,
                     left_cached[li] if left_cached else None,
                     right_cached[ri] if right_cached else None,
+                    left_types[li] if left_types else None,
+                    right_types[ri] if right_types else None,
+                    left_known[li] if left_known else None,
+                    right_known[ri] if right_known else None,
                 )
                 append_pair(
                     li, ri, "same" if equal else "different",
@@ -974,6 +1026,10 @@ class ExcelComparator:
         spec: List[Tuple[int, int, int]],
         left_cached_row: Optional[List[str]] = None,
         right_cached_row: Optional[List[str]] = None,
+        left_types_row: Optional[List[str]] = None,
+        right_types_row: Optional[List[str]] = None,
+        left_cached_known_row: Optional[List[bool]] = None,
+        right_cached_known_row: Optional[List[bool]] = None,
     ) -> Tuple[bool, List[int]]:
         """_rows_equal_aligned 的快速版：直接迭代预计算列规格，结果完全一致。"""
         has_cached = left_cached_row is not None and right_cached_row is not None
@@ -984,9 +1040,39 @@ class ExcelComparator:
             if lv != rv:
                 diff_cells.append(idx)
                 continue
+            # 文本 "=1+1" 和公式 =1+1 值字符串相同但语义不同：类型不同即差异
+            if lv != "" or rv != "":
+                if left_types_row is not None and right_types_row is not None:
+                    lt = (
+                        left_types_row[l_col]
+                        if l_col is not None and l_col < len(left_types_row)
+                        else ""
+                    )
+                    rt = (
+                        right_types_row[r_col]
+                        if r_col is not None and r_col < len(right_types_row)
+                        else ""
+                    )
+                    if lt and rt and lt != rt:
+                        diff_cells.append(idx)
+                        continue
             # 公式相同：若两侧都有缓存计算值，进一步比较计算值
             # （检测"公式相同但计算结果不同"的差异）
             if has_cached:
+                # “没有缓存”是未知状态，不等于“缓存结果为空”：一侧未知时
+                # 不能把另一侧的结果拿来比较，否则保存后会出现凭空差异。
+                if left_cached_known_row is not None and (
+                    l_col is None
+                    or l_col >= len(left_cached_known_row)
+                    or not left_cached_known_row[l_col]
+                ):
+                    continue
+                if right_cached_known_row is not None and (
+                    r_col is None
+                    or r_col >= len(right_cached_known_row)
+                    or not right_cached_known_row[r_col]
+                ):
+                    continue
                 lcv = (
                     left_cached_row[l_col]
                     if l_col is not None and l_col < len(left_cached_row)

@@ -454,7 +454,8 @@ class BottomBar(QFrame):
             if new_name in self._tabs:
                 QMessageBox.warning(self, "重命名失败", f"名称已存在: {new_name}")
                 return
-            self.rename_tab(name, new_name)
+            # 先发请求；只有宿主校验并成功改名工作簿后，才由宿主调用
+            # rename_tab 更新界面，避免非法/失败改名先把标签改坏。
             self.sheet_renamed.emit(name, new_name)
 
     def _on_nav_context_menu(self, pos) -> None:

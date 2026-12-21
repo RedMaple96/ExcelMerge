@@ -84,6 +84,42 @@ class ExcelMerger:
                 tgt_cell.hyperlink = copy(src_cell.hyperlink)
         for data_validation in source_ws.data_validations.dataValidation:
             target_ws.add_data_validation(copy(data_validation))
+
+        # Excel 表 / 条件格式 / 打印设置：整表覆盖也要保留
+        for table in getattr(source_ws, "tables", {}).values():
+            from openpyxl.worksheet.table import Table
+
+            new_table = Table(
+                displayName=table.displayName,
+                name=table.name,
+                ref=table.ref,
+            )
+            new_table.id = table.id
+            try:
+                target_ws.add_table(new_table)
+            except ValueError:
+                # 目标工作簿已有同名 table：跳过，不影响其他内容
+                pass
+        for cf in source_ws.conditional_formatting:
+            for rule in cf.rules:
+                try:
+                    target_ws.conditional_formatting.add(
+                        str(cf.sqref), copy(rule)
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+        if source_ws.print_area:
+            target_ws.print_area = source_ws.print_area
+        if source_ws.print_title_rows:
+            target_ws.print_title_rows = source_ws.print_title_rows
+        if source_ws.print_title_cols:
+            target_ws.print_title_cols = source_ws.print_title_cols
+        try:
+            target_ws.page_margins = copy(source_ws.page_margins)
+            target_ws.page_setup = copy(source_ws.page_setup)
+            target_ws.print_options = copy(source_ws.print_options)
+        except Exception:  # noqa: BLE001
+            pass
         return target_ws
 
     @staticmethod
@@ -116,8 +152,28 @@ class ExcelMerger:
 
         from openpyxl import load_workbook as _load_workbook
 
+        # openpyxl 的 Image.ref 是可消费的流：保存后会关闭它，导致源工作簿
+        # 之后再次保存报 I/O operation on closed file。先取出图片字节，
+        # 保存前和保存后都把 ref 换回全新的 BytesIO，源工作簿才可继续使用。
+        image_snapshots = []
+        for ws in source_wb.worksheets:
+            for image in getattr(ws, "_images", []):
+                try:
+                    data = image._data()
+                    image.ref = BytesIO(data)
+                    image_snapshots.append((image, data))
+                except Exception:  # noqa: BLE001 — 图片读取失败不阻断克隆
+                    continue
+
         buffer = BytesIO()
-        source_wb.save(buffer)
+        try:
+            source_wb.save(buffer)
+        finally:
+            for image, data in image_snapshots:
+                try:
+                    image.ref = BytesIO(data)
+                except Exception:  # noqa: BLE001
+                    pass
         buffer.seek(0)
         new_wb = _load_workbook(buffer)
         # 源工作簿若已编辑过，它的公式缓存本就不可信，新工作簿延续该状态
@@ -129,6 +185,29 @@ class ExcelMerger:
     # 合并单元格维护（openpyxl 的 insert/delete_rows/cols 不会同步移动
     # merged ranges，必须按 Excel 语义手动调整，否则会错位甚至丢数据）
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _map_merged_columns(
+        min_c: int, max_c: int, col_mapping: Optional[List[Tuple[int, int]]]
+    ) -> Optional[Tuple[int, int]]:
+        """把源合并区的列范围映射成目标列范围；不连续/锚点倒置时返回 None。
+
+        min_c/max_c 是 1-based 合并区范围；col_mapping 是 0-based
+        (src_col, tgt_col) 列表。合并区要求目标列
+        连续且左上角锚点仍是最小列，否则不能安全重建。
+        """
+        if col_mapping is None:
+            return (min_c, max_c)
+        mapping = dict(col_mapping)
+        try:
+            mapped = [mapping[c - 1] for c in range(min_c, max_c + 1)]
+        except KeyError:
+            return None
+        if any(b != a + 1 for a, b in zip(mapped, mapped[1:])):
+            return None
+        if mapped[0] != min(mapped):
+            return None
+        return (mapped[0] + 1, mapped[-1] + 1)
+
     @staticmethod
     def _rebuild_merged_ranges(
         ws: Worksheet, specs: List[Tuple[int, int, int, int]]
@@ -299,6 +378,62 @@ class ExcelMerger:
         return v if v != "" else None
 
     @staticmethod
+    def _translate_formula_references(
+        formula: str,
+        col_map: Optional[dict] = None,
+        row_map: Optional[dict] = None,
+    ) -> str:
+        """按列/行坐标映射改写同表公式的 A1 引用。
+
+        列被重排时只复制公式字符串会让它引用错列（甚至自引用）。用 openpyxl
+        Tokenizer 只处理 RANGE 操作数、跳过字符串字面量；跨表引用（含 !）和
+        无法映射的引用保持原样。
+        """
+        if not isinstance(formula, str) or not formula.startswith("="):
+            return formula
+        if not col_map and not row_map:
+            return formula
+        import re
+
+        from openpyxl.formula.tokenizer import Tokenizer
+        from openpyxl.utils import column_index_from_string, get_column_letter
+
+        ref_re = re.compile(
+            r"(?<![A-Za-z0-9_.])(\$?)([A-Z]{1,3})(\$?)(\d+)(?![A-Za-z0-9_(])"
+        )
+        try:
+            tokenizer = Tokenizer(formula)
+        except Exception:  # noqa: BLE001
+            return formula
+
+        def _repl(m: "re.Match") -> str:
+            col_abs, letters, row_abs, digits = m.groups()
+            try:
+                ci = column_index_from_string(letters) - 1
+                ri = int(digits) - 1
+            except Exception:  # noqa: BLE001
+                return m.group(0)
+            nc = col_map.get(ci) if col_map else ci
+            nr = row_map.get(ri) if row_map else ri
+            if nc is None or nr is None:
+                return m.group(0)
+            return (
+                f"{col_abs}{get_column_letter(nc + 1)}{row_abs}{nr + 1}"
+            )
+
+        out: List[str] = []
+        for token in tokenizer.items:
+            value = token.value
+            if (
+                token.type == "OPERAND"
+                and token.subtype == "RANGE"
+                and "!" not in value
+            ):
+                value = ref_re.sub(_repl, value)
+            out.append(value)
+        return "=" + "".join(out)
+
+    @staticmethod
     def _sync_exclusive_columns(
         diff_result: DiffResult,
         source: SheetData,
@@ -371,6 +506,22 @@ class ExcelMerger:
         """
         aligned_cols = diff_result.aligned_cols
 
+        # 列被重排时公式里的 A1 引用要跟着映射（否则 =B2*C2 会自引用）
+        col_translate = {
+            cp.right_col: cp.left_col
+            for cp in aligned_cols
+            if cp.status == "same"
+            and cp.right_col is not None
+            and cp.left_col is not None
+        }
+        row_translate = {
+            p.right_row: p.left_row
+            for p in diff_result.aligned_rows
+            if p.status in ("same", "different")
+            and p.right_row is not None
+            and p.left_row is not None
+        }
+
         # 1. 覆盖 different 单元格（必须在插列之前，使用原始列索引）
         for pair in diff_result.aligned_rows:
             if pair.status != "different":
@@ -394,6 +545,10 @@ class ExcelMerger:
                 )
                 ExcelLoader.copy_cell_value(src_cell, tgt_cell, cached)
                 ExcelLoader.copy_cell_style(src_cell, tgt_cell)
+                if isinstance(src_cell.value, str) and src_cell.value.startswith("="):
+                    tgt_cell.value = ExcelMerger._translate_formula_references(
+                        src_cell.value, col_translate, row_translate
+                    )
 
         # 2. 右侧独占列插入左侧（右覆盖：以右侧列结构为准）
         target_map = ExcelMerger._sync_exclusive_columns(
@@ -439,6 +594,21 @@ class ExcelMerger:
         """
         aligned_cols = diff_result.aligned_cols
 
+        col_translate = {
+            cp.left_col: cp.right_col
+            for cp in aligned_cols
+            if cp.status == "same"
+            and cp.left_col is not None
+            and cp.right_col is not None
+        }
+        row_translate = {
+            p.left_row: p.right_row
+            for p in diff_result.aligned_rows
+            if p.status in ("same", "different")
+            and p.left_row is not None
+            and p.right_row is not None
+        }
+
         # 1. 覆盖 different 单元格（必须在插列之前，使用原始列索引）
         for pair in diff_result.aligned_rows:
             if pair.status != "different":
@@ -462,6 +632,10 @@ class ExcelMerger:
                 )
                 ExcelLoader.copy_cell_value(src_cell, tgt_cell, cached)
                 ExcelLoader.copy_cell_style(src_cell, tgt_cell)
+                if isinstance(src_cell.value, str) and src_cell.value.startswith("="):
+                    tgt_cell.value = ExcelMerger._translate_formula_references(
+                        src_cell.value, col_translate, row_translate
+                    )
 
         # 2. 左侧独占列插入右侧（左覆盖：以左侧列结构为准）
         target_map = ExcelMerger._sync_exclusive_columns(
@@ -581,6 +755,8 @@ class ExcelMerger:
         - 返回插入行号(1-based)。
         """
         insert_ws_row = target_insert_row_idx + 1  # 0-based -> 1-based
+        if target.worksheet.parent is not None:
+            ExcelLoader.invalidate_cached_values(target.worksheet.parent)
         # 先解除合并、插入行，再按调整后的范围重建：不能先 merge 到新位置，
         # 因为 merge_cells 会清空该位置原有的数据（即要后移的邻近行）。
         new_specs = ExcelMerger._adjust_merged_ranges_for_row_insert(
@@ -627,6 +803,14 @@ class ExcelMerger:
         for min_r, min_c, max_r, max_c in ExcelMerger._find_merged_ranges_for_row(
             source, src_ws_row
         ):
+            mapped_cols = ExcelMerger._map_merged_columns(
+                min_c, max_c, col_mapping
+            )
+            if mapped_cols is None:
+                # 列序映射后不连续（无法安全表达为单一合并区）：跳过而不是
+                # 用源列号硬 merge（会把目标的有效列内容清掉）
+                continue
+            min_c, max_c = mapped_cols
             new_min_row = insert_ws_row
             new_max_row = insert_ws_row + (max_r - min_r)
             try:
@@ -727,6 +911,8 @@ class ExcelMerger:
         - 返回插入列号(1-based)。
         """
         insert_ws_col = target_insert_col_idx + 1  # 0-based -> 1-based
+        if target.worksheet.parent is not None:
+            ExcelLoader.invalidate_cached_values(target.worksheet.parent)
         # 与插行相同：先快照并解除，移动列后再重建，避免提前清空邻近数据
         new_specs = ExcelMerger._adjust_merged_ranges_for_col_insert(
             target.worksheet, insert_ws_col
@@ -739,6 +925,12 @@ class ExcelMerger:
         if row_mapping is not None:
             for src_row, tgt_row in row_mapping:
                 src_cell = source.worksheet.cell(row=src_row + 1, column=src_ws_col)
+                # 与插行同理：空值复制不能把扩展后的合并区又解除掉
+                if isinstance(
+                    target.worksheet.cell(row=tgt_row + 1, column=insert_ws_col),
+                    MergedCell,
+                ) and src_cell.value is None:
+                    continue
                 tgt_cell = ExcelMerger._ensure_writable_cell(
                     target.worksheet, tgt_row + 1, insert_ws_col
                 )
@@ -749,6 +941,11 @@ class ExcelMerger:
             for row in range(max_row):
                 ws_row = row + 1
                 src_cell = source.worksheet.cell(row=ws_row, column=src_ws_col)
+                if isinstance(
+                    target.worksheet.cell(row=ws_row, column=insert_ws_col),
+                    MergedCell,
+                ) and src_cell.value is None:
+                    continue
                 tgt_cell = ExcelMerger._ensure_writable_cell(
                     target.worksheet, ws_row, insert_ws_col
                 )
@@ -782,6 +979,8 @@ class ExcelMerger:
         使两侧行数一致。多个删除按从后往前执行以避免位置偏移。
         """
         del_row = target_row_idx + 1
+        if target.worksheet.parent is not None:
+            ExcelLoader.invalidate_cached_values(target.worksheet.parent)
         new_specs = ExcelMerger._adjust_merged_ranges_for_row_delete(
             target.worksheet, del_row
         )
@@ -797,6 +996,8 @@ class ExcelMerger:
         使两侧列数一致。多个删除按从后往前执行以避免位置偏移。
         """
         del_col = target_col_idx + 1
+        if target.worksheet.parent is not None:
+            ExcelLoader.invalidate_cached_values(target.worksheet.parent)
         new_specs = ExcelMerger._adjust_merged_ranges_for_col_delete(
             target.worksheet, del_col
         )
@@ -821,6 +1022,8 @@ class ExcelMerger:
         - 返回追加行号(1-based)。
         """
         append_row = target.worksheet.max_row + 1
+        if target.worksheet.parent is not None:
+            ExcelLoader.invalidate_cached_values(target.worksheet.parent)
         src_ws_row = source_row_idx + 1
 
         # 逐列复制值与样式（提供列映射时按对齐列复制，避免结构不同时错位）
@@ -852,6 +1055,12 @@ class ExcelMerger:
         for min_r, min_c, max_r, max_c in ExcelMerger._find_merged_ranges_for_row(
             source, src_ws_row
         ):
+            mapped_cols = ExcelMerger._map_merged_columns(
+                min_c, max_c, col_mapping
+            )
+            if mapped_cols is None:
+                continue
+            min_c, max_c = mapped_cols
             new_min_row = append_row
             # 保持行跨度(max_r - min_r)不变
             new_max_row = append_row + (max_r - min_r)

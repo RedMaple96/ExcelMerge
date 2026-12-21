@@ -209,6 +209,71 @@ class ExcelComparator:
                 left.cached_known, right.cached_known,
             )
 
+        # 列被重排时，同样的公式文本可能引用不同的字段（如 =B2/C2 在两种
+        # 列序下含义不同）。把右侧公式按列映射翻译到左侧坐标再比较文本。
+        reordered_same = [
+            cp for cp in aligned_cols
+            if cp.status == "same"
+            and cp.left_col is not None and cp.right_col is not None
+            and cp.left_col != cp.right_col
+        ]
+        if reordered_same:
+            from src.core.merger import ExcelMerger
+
+            col_map = {
+                cp.right_col: cp.left_col for cp in aligned_cols
+                if cp.status == "same"
+                and cp.left_col is not None and cp.right_col is not None
+            }
+            row_map = {
+                p.right_row: p.left_row for p in aligned_rows
+                if p.right_row is not None and p.left_row is not None
+            }
+            expanded_rows = False
+            for ai, pair in enumerate(aligned_rows):
+                if pair.status not in ("same", "different"):
+                    continue
+                if pair.left_row is None or pair.right_row is None:
+                    continue
+                lvals = left.values[pair.left_row]
+                rvals = right.values[pair.right_row]
+                ltypes = left.value_types[pair.left_row] if left.value_types else None
+                rtypes = right.value_types[pair.right_row] if right.value_types else None
+                if not ltypes or not rtypes:
+                    continue
+                for ci, cp in enumerate(aligned_cols):
+                    if cp.status != "same" or ci in ignore_set:
+                        continue
+                    if cp.left_col >= len(lvals) or cp.right_col >= len(rvals):
+                        continue
+                    lv = lvals[cp.left_col]
+                    rv = rvals[cp.right_col]
+                    if lv != rv or lv == "":
+                        continue
+                    if ltypes[cp.left_col] != "f" or rtypes[cp.right_col] != "f":
+                        continue
+                    translated = ExcelMerger._translate_formula_references(
+                        rv, col_map, row_map
+                    )
+                    if translated == lv:
+                        continue
+                    if ci not in pair.diff_cells:
+                        pair.diff_cells.append(ci)
+                    if pair.status == "same":
+                        pair.status = "different"
+                        stats["same"] -= 1
+                        stats["different"] += 1
+                        expanded_rows = True
+            if expanded_rows:
+                diff_row_indices[:] = [
+                    i for i, p in enumerate(aligned_rows) if p.status != "same"
+                ]
+            diff_cell_set.clear()
+            for i, p in enumerate(aligned_rows):
+                if p.status == "different":
+                    for c in p.diff_cells:
+                        diff_cell_set.add((i, c))
+
         return DiffResult(
             aligned_rows=aligned_rows,
             aligned_cols=aligned_cols,

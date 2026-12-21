@@ -2685,6 +2685,31 @@ class MainWindow(QMainWindow):
 
         old_index = wb.sheetnames.index(name)
         worksheet = wb[name]
+        # 被其他工作表公式引用的明细页不能悄悄删掉产生 #REF!/残留旧缓存：
+        # 先提示并阻止，由用户先处理引用（审查建议的保守路径）。
+        import re as _re
+        pat = _re.compile(
+            r"(?:'" + _re.escape(name.replace("'", "''")) + "'|"
+            + _re.escape(name) + r")!", _re.IGNORECASE
+        )
+        referrers = []
+        for _ws in wb.worksheets:
+            if _ws is worksheet:
+                continue
+            for _r, _c, _cell in ExcelLoader._iter_cells(_ws):
+                if not ExcelLoader._is_formula_cell(_cell):
+                    continue
+                _text = ExcelMerger._formula_text(_cell)
+                if _text and pat.search(_text):
+                    referrers.append(_ws.title)
+                    break
+        if referrers:
+            QMessageBox.warning(
+                self, "无法删除工作表",
+                f"工作表「{name}」被其他表的公式引用（{', '.join(referrers)}），"
+                "请先修改或移除引用后再删除。"
+            )
+            return
         wb.remove(worksheet)
         # 删表后原表公式引用失效/缓存结果过期：作废全部缓存并要求重算
         ExcelLoader.invalidate_cached_values(wb)
@@ -2892,6 +2917,10 @@ class MainWindow(QMainWindow):
             return
 
         side = tasks[0][4]
+        _before_values = tuple(tuple(row) for row in (
+            self.left_sheet_data if side == "left" else self.right_sheet_data
+        ).values)
+        _before_dirty = self._dirty.get(side, False)
         is_left = self._ctx_table is self.left_table
         # 构建列映射：same 列的 (src_col, tgt_col)，按对齐顺序
         aligned_cols = self.diff_result.aligned_cols
@@ -2906,6 +2935,14 @@ class MainWindow(QMainWindow):
         overwrite_tasks = [t for t in tasks if t[5] == "overwrite"]
         insert_tasks = [t for t in tasks if t[5] == "insert"]
         delete_tasks = [t for t in tasks if t[5] == "delete"]
+        _copy_col_dict = dict(col_mapping)
+        _copy_row_map = {}
+        for _p in self.diff_result.aligned_rows:
+            if _p.left_row is not None and _p.right_row is not None:
+                if is_left:
+                    _copy_row_map[_p.left_row] = _p.right_row
+                else:
+                    _copy_row_map[_p.right_row] = _p.left_row
 
         failures = 0
         successes = 0
@@ -2917,6 +2954,21 @@ class MainWindow(QMainWindow):
                 ExcelMerger.copy_row_to_other(
                     source, src_idx, target, tgt_idx, 0, col_mapping
                 )
+                # 整行复制也必须按目标列序/行序改写公式（与单格入口一致）
+                for _sc, _tc in col_mapping:
+                    _scell = source.worksheet.cell(row=src_idx + 1, column=_sc + 1)
+                    if not ExcelLoader._is_formula_cell(_scell):
+                        continue
+                    _stext = ExcelMerger._formula_text(_scell)
+                    if not _stext:
+                        continue
+                    _nt = ExcelMerger._translate_formula_references(
+                        _stext, _copy_col_dict, _copy_row_map
+                    )
+                    if _nt != _stext:
+                        target.worksheet.cell(
+                            row=tgt_idx + 1, column=_tc + 1
+                        ).value = _nt
                 successes += 1
             except Exception as exc:  # noqa: BLE001
                 failures += 1
@@ -2934,9 +2986,46 @@ class MainWindow(QMainWindow):
             source, src_idx, target, tgt_idx, _side, _mode = task
             try:
                 if kind == "insert":
+                    # 插入行前先把已有公式中指向下移行的引用 +1
+                    _shift = {
+                        _i: (_i if _i < tgt_idx else _i + 1)
+                        for _i in range(target.worksheet.max_row + 3)
+                    }
+                    for _rr, _cc, _cell in ExcelLoader._iter_cells(target.worksheet):
+                        if not ExcelLoader._is_formula_cell(_cell):
+                            continue
+                        _tt = ExcelMerger._formula_text(_cell)
+                        if _tt:
+                            _nn = ExcelMerger._translate_formula_references(_tt, None, _shift)
+                            if _nn != _tt:
+                                _cell.value = _nn
                     ExcelMerger.insert_row_to_other(
                         source, src_idx, target, tgt_idx, 0, col_mapping
                     )
+                    _ins_map = {}
+                    for _p in self.diff_result.aligned_rows:
+                        if _p.left_row is not None and _p.right_row is not None:
+                            if is_left:
+                                _ss, _tt2 = _p.left_row, _p.right_row
+                            else:
+                                _ss, _tt2 = _p.right_row, _p.left_row
+                            if _tt2 >= tgt_idx:
+                                _tt2 += 1
+                            _ins_map[_ss] = _tt2
+                    _ins_map[src_idx] = tgt_idx
+                    for _sc, _tc in col_mapping:
+                        _scell = source.worksheet.cell(row=src_idx + 1, column=_sc + 1)
+                        if not ExcelLoader._is_formula_cell(_scell):
+                            continue
+                        _stext = ExcelMerger._formula_text(_scell)
+                        if _stext:
+                            _nt = ExcelMerger._translate_formula_references(
+                                _stext, _copy_col_dict, _ins_map
+                            )
+                            if _nt != _stext:
+                                target.worksheet.cell(
+                                    row=tgt_idx + 1, column=_tc + 1
+                                ).value = _nt
                 else:
                     ExcelMerger.delete_row(target, tgt_idx)
             except Exception as exc:  # noqa: BLE001
@@ -2947,8 +3036,14 @@ class MainWindow(QMainWindow):
 
         if failures:
             # 异常可能在写完值、复制样式时才抛出（外层 success 计数还没加），
-            # 因此失败后也要从工作表重新提取并刷新，如实反映已发生的改动
+            # 因此失败后也要从工作表重新提取并刷新，如实反映已发生的改动；
+            # 若逐值比较确认什么都没变，则恢复原 dirty 状态。
             self._post_merge(side)
+            _after = tuple(tuple(row) for row in (
+                self.left_sheet_data if side == "left" else self.right_sheet_data
+            ).values)
+            if _after == _before_values:
+                self._dirty[side] = _before_dirty
             QMessageBox.critical(
                 self, "复制失败", f"复制行失败 ({failures}/{len(tasks)}):\n{last_exc}"
             )
@@ -3074,6 +3169,10 @@ class MainWindow(QMainWindow):
             return
 
         side = tasks[0][4]
+        _before_values = tuple(tuple(row) for row in (
+            self.left_sheet_data if side == "left" else self.right_sheet_data
+        ).values)
+        _before_dirty = self._dirty.get(side, False)
         is_left = self._ctx_table is self.left_table
         # 构建行映射：双侧都有数据的行（same + different）的 (src_row, tgt_row)，
         # 按对齐顺序。different 行两侧都有该行，列值应当被复制，否则差异行
@@ -3090,6 +3189,14 @@ class MainWindow(QMainWindow):
         overwrite_tasks = [t for t in tasks if t[5] == "overwrite"]
         insert_tasks = [t for t in tasks if t[5] == "insert"]
         delete_tasks = [t for t in tasks if t[5] == "delete"]
+        _copy_col_map = {}
+        for _cp in self.diff_result.aligned_cols:
+            if _cp.status == "same":
+                if is_left and _cp.left_col is not None and _cp.right_col is not None:
+                    _copy_col_map[_cp.left_col] = _cp.right_col
+                elif not is_left and _cp.left_col is not None and _cp.right_col is not None:
+                    _copy_col_map[_cp.right_col] = _cp.left_col
+        _copy_row_dict = dict(row_mapping)
 
         failures = 0
         successes = 0
@@ -3101,6 +3208,21 @@ class MainWindow(QMainWindow):
                 ExcelMerger.copy_column_to_other(
                     source, src_col, target, tgt_col, 0, row_mapping
                 )
+                # 整列复制也按目标列序改写公式（重排后不能自引用）
+                for _sr, _tr in row_mapping:
+                    _scell = source.worksheet.cell(row=_sr + 1, column=src_col + 1)
+                    if not ExcelLoader._is_formula_cell(_scell):
+                        continue
+                    _stext = ExcelMerger._formula_text(_scell)
+                    if not _stext:
+                        continue
+                    _nt = ExcelMerger._translate_formula_references(
+                        _stext, _copy_col_map, _copy_row_dict
+                    )
+                    if _nt != _stext:
+                        target.worksheet.cell(
+                            row=_tr + 1, column=tgt_col + 1
+                        ).value = _nt
                 successes += 1
             except Exception as exc:  # noqa: BLE001
                 failures += 1
@@ -3128,6 +3250,11 @@ class MainWindow(QMainWindow):
 
         if failures:
             self._post_merge(side)  # 如实显示已生效的部分修改
+            _after = tuple(tuple(row) for row in (
+                self.left_sheet_data if side == "left" else self.right_sheet_data
+            ).values)
+            if _after == _before_values:
+                self._dirty[side] = _before_dirty
             QMessageBox.critical(
                 self, "复制失败", f"复制列失败 ({failures}/{len(tasks)}):\n{last_exc}"
             )
@@ -3182,6 +3309,10 @@ class MainWindow(QMainWindow):
             return
 
         side = next(iter(row_resolved.values()))[4]
+        _before_values = tuple(tuple(row) for row in (
+            self.left_sheet_data if side == "left" else self.right_sheet_data
+        ).values)
+        _before_dirty = self._dirty.get(side, False)
         aligned_cols = self.diff_result.aligned_cols
         is_left = self._ctx_table is self.left_table
         aligned_rows = self.diff_result.aligned_rows
@@ -3246,6 +3377,11 @@ class MainWindow(QMainWindow):
 
         if failures:
             self._post_merge(side)  # 部分单元格已生效：刷新显示并标脏
+            _after = tuple(tuple(row) for row in (
+                self.left_sheet_data if side == "left" else self.right_sheet_data
+            ).values)
+            if _after == _before_values:
+                self._dirty[side] = _before_dirty
             QMessageBox.critical(
                 self, "复制失败", f"复制单元格失败 ({failures}):\n{last_exc}"
             )
@@ -3696,6 +3832,21 @@ class MainWindow(QMainWindow):
                     new_text = change(value, old_name, new_name)
                     if new_text != value:
                         cell.value = new_text
+        for ws in wb.worksheets:
+            try:
+                for dv in ws.data_validations.dataValidation:
+                    for attr in ("formula1", "formula2"):
+                        val = getattr(dv, attr, None)
+                        if isinstance(val, str):
+                            setattr(dv, attr, change(val, old_name, new_name))
+                for defined_name in ws.defined_names.values():
+                    attr_text = getattr(defined_name, "attr_text", None)
+                    if isinstance(attr_text, str):
+                        new_attr = change(attr_text, old_name, new_name)
+                        if new_attr != attr_text:
+                            defined_name.attr_text = new_attr
+            except Exception:  # noqa: BLE001
+                pass
         try:
             for defined_name in wb.defined_names.values():
                 attr_text = getattr(defined_name, "attr_text", None)

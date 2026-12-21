@@ -404,6 +404,8 @@ class ExcelMerger:
         formula: str,
         col_map: Optional[dict] = None,
         row_map: Optional[dict] = None,
+        deleted_rows: Optional[set] = None,
+        deleted_cols: Optional[set] = None,
     ) -> str:
         """按列/行坐标映射改写同表公式的 A1 引用。
 
@@ -430,6 +432,10 @@ class ExcelMerger:
                 ri = int(digits) - 1
             except Exception:  # noqa: BLE001
                 return None
+            if deleted_cols and ci in deleted_cols:
+                return "#REF!"
+            if deleted_rows and ri in deleted_rows:
+                return "#REF!"
             nc = col_map.get(ci) if col_map else ci
             nr = row_map.get(ri) if row_map else ri
             if nc is None or nr is None:
@@ -464,12 +470,18 @@ class ExcelMerger:
                 r1, r2 = r2, r1
             mapped = []
             for rr in range(r1, r2 + 1):
+                if deleted_rows and rr in deleted_rows:
+                    continue
                 for cc in range(c1, c2 + 1):
+                    if deleted_cols and cc in deleted_cols:
+                        continue
                     mc = col_map.get(cc) if col_map else cc
                     mr = row_map.get(rr) if row_map else rr
                     if mc is None or mr is None:
                         return value
                     mapped.append((mc, mr))
+            if not mapped:
+                return "#REF!"
             cols_sorted = sorted({m[0] for m in mapped})
             rows_sorted = sorted({m[1] for m in mapped})
             contiguous = (
@@ -477,15 +489,96 @@ class ExcelMerger:
                 and rows_sorted == list(range(rows_sorted[0], rows_sorted[-1] + 1))
                 and len(mapped) == len(cols_sorted) * len(rows_sorted)
             )
+            original_order = [
+                (cc, rr) for rr in range(r1, r2 + 1) for cc in range(c1, c2 + 1)
+            ]
+            if mapped == original_order:
+                # 映射前后坐标完全一致：保留原文本（包括 $ 绝对引用）
+                return value
             if contiguous:
+                # 若有 $ 标记，沿用原始端点的绝对标记
+                ca = ma.group(1) or mb.group(1) if ma.group(1) == mb.group(1) else ""
+                ra = ma.group(3) or mb.group(3) if ma.group(3) == mb.group(3) else ""
                 return (
-                    f"{get_column_letter(cols_sorted[0] + 1)}{rows_sorted[0] + 1}:"
-                    f"{get_column_letter(cols_sorted[-1] + 1)}{rows_sorted[-1] + 1}"
+                    f"{ca}{get_column_letter(cols_sorted[0] + 1)}{ra}{rows_sorted[0] + 1}:"
+                    f"{ca}{get_column_letter(cols_sorted[-1] + 1)}{ra}{rows_sorted[-1] + 1}"
                 )
             # 列被重排后范围不连续：保留原引用集合（如 SUM(B2,D2)）
             return ",".join(
                 f"{get_column_letter(mc + 1)}{mr + 1}" for mc, mr in mapped
             )
+
+        def _mapped_ordered(value):
+            parts = value.split(":")
+            if len(parts) != 2:
+                return None
+            ma = ref_re.match(parts[0]); mb = ref_re.match(parts[1])
+            if not ma or not mb:
+                return None
+            try:
+                cc1 = column_index_from_string(ma.group(2).upper()) - 1
+                rr1 = int(ma.group(4)) - 1
+                cc2 = column_index_from_string(mb.group(2).upper()) - 1
+                rr2 = int(mb.group(4)) - 1
+            except Exception:  # noqa: BLE001
+                return None
+            out = []
+            for rr in range(min(rr1, rr2), max(rr1, rr2) + 1):
+                for cc in range(min(cc1, cc2), max(cc1, cc2) + 1):
+                    mc = col_map.get(cc) if col_map else cc
+                    mr = row_map.get(rr) if row_map else rr
+                    if mc is None or mr is None:
+                        return None
+                    out.append((mc, mr))
+            return out
+
+        # INDEX(range, ...) 的第一个参数是有顺序的数组：映射后顺序若颠倒，
+        # 要保留原元素顺序（转成数组常量），不能按坐标排序变成另一段范围。
+        def _split_args(text):
+            args, buf, depth, quote = [], [], 0, None
+            i = 0
+            while i < len(text):
+                ch = text[i]
+                if quote:
+                    buf.append(ch)
+                    if ch == quote:
+                        if i + 1 < len(text) and text[i + 1] == quote:
+                            buf.append(text[i + 1]); i += 1
+                        else:
+                            quote = None
+                elif ch in ('"', "'"):
+                    quote = ch; buf.append(ch)
+                elif ch == "(":
+                    depth += 1; buf.append(ch)
+                elif ch == ")":
+                    depth -= 1; buf.append(ch)
+                elif ch == "," and depth == 0:
+                    args.append("".join(buf)); buf = []
+                else:
+                    buf.append(ch)
+                i += 1
+            args.append("".join(buf))
+            return args
+
+        def _fix_index(m):
+            args = _split_args(m.group(1))
+            if args and ":" in args[0]:
+                ordered = _mapped_ordered(args[0].strip())
+                if ordered:
+                    # 判断映射后的顺序是否单调（正常连续范围可直接走常规翻译）
+                    cols = [c for c, _ in ordered]
+                    rows = [r for _, r in ordered]
+                    monotonic = (
+                        (cols == sorted(cols) and rows == sorted(rows))
+                        and len(set(cols)) * len(set(rows)) == len(ordered)
+                    )
+                    if not monotonic:
+                        args[0] = "{" + ",".join(
+                            f"{get_column_letter(c + 1)}{r + 1}" for c, r in ordered
+                        ) + "}"
+            return "INDEX(" + ",".join(args) + ")"
+
+        formula = re.sub(r"(?i)INDEX\(([^()]*)\)", _fix_index, formula)
 
         try:
             tokenizer = Tokenizer(formula)
@@ -505,6 +598,55 @@ class ExcelMerger:
                     mapped = _map_single(value)
                     if mapped is not None:
                         value = mapped
+            out.append(value)
+        result = "=" + "".join(out)
+
+        # 范围被列重排拆成多个引用后，不能把逗号直接放进 COUNTIF（会多出参数）。
+        # 改成等价的多个 COUNTIF 相加（例如 COUNTIF(B2,">0")+COUNTIF(D2,">0")）。
+        if "COUNTIF(" in result.upper():
+            def _fix_countif(m):
+                args = _split_args(m.group(1))
+                if len(args) == 2:
+                    return m.group(0)
+                if len(args) < 2:
+                    return m.group(0)
+                crit = args[-1]
+                refs = args[:-1]
+                if any(not re.match(r"^[A-Za-z]{1,3}[0-9]+$", x.strip()) for x in refs):
+                    return m.group(0)
+                return "+".join(
+                    f"COUNTIF({x.strip()},{crit})" for x in refs
+                )
+            result = re.sub(r"(?i)COUNTIF\(([^()]*)\)", _fix_countif, result)
+        return result
+
+    @staticmethod
+    def _translate_sheet_formula_references(
+        formula: str, sheet_name: str, col_map=None, row_map=None,
+        deleted_rows=None, deleted_cols=None,
+    ) -> str:
+        """改写指定工作表中公式的跨表引用（只处理 ref! 的坐标）。"""
+        if not isinstance(formula, str) or "!" not in formula:
+            return formula
+        from openpyxl.formula.tokenizer import Tokenizer
+        try:
+            tokenizer = Tokenizer(formula)
+        except Exception:  # noqa: BLE001
+            return formula
+        out = []
+        for token in tokenizer.items:
+            value = token.value
+            if token.type == "OPERAND" and token.subtype == "RANGE" and "!" in value:
+                prefix, ref = value.rsplit("!", 1)
+                plain = prefix
+                if plain.startswith("'") and plain.endswith("'"):
+                    plain = plain[1:-1].replace("''", "'")
+                if plain.casefold() == sheet_name.casefold():
+                    mapped = ExcelMerger._translate_formula_references(
+                        "=" + ref, col_map, row_map,
+                        deleted_rows=deleted_rows, deleted_cols=deleted_cols,
+                    )[1:]
+                    value = prefix + "!" + mapped
             out.append(value)
         return "=" + "".join(out)
 
@@ -537,6 +679,8 @@ class ExcelMerger:
         target_col_map: dict,
         src_is_right: bool,
         orig_formulas: dict,
+        src_row_map: Optional[dict] = None,
+        tgt_row_map: Optional[dict] = None,
     ) -> None:
         """合并完成后，用最终布局映射统一改写所有公式。
 
@@ -551,14 +695,15 @@ class ExcelMerger:
                 src_col_map[sc] = target_col_map[i]
             if tc is not None:
                 tgt_col_map[tc] = target_col_map[i]
-        src_row_map = {}
-        tgt_row_map = {}
-        for i, pair in enumerate(aligned_rows):
-            sr, tr = (pair.right_row, pair.left_row) if src_is_right else (pair.left_row, pair.right_row)
-            if sr is not None:
-                src_row_map[sr] = i
-            if tr is not None:
-                tgt_row_map[tr] = i
+        if src_row_map is None or tgt_row_map is None:
+            src_row_map = {}
+            tgt_row_map = {}
+            for i, pair in enumerate(aligned_rows):
+                sr, tr = (pair.right_row, pair.left_row) if src_is_right else (pair.left_row, pair.right_row)
+                if sr is not None:
+                    src_row_map[sr] = i
+                if tr is not None:
+                    tgt_row_map[tr] = i
         for _r, _c, cell in ExcelLoader._iter_cells(target.worksheet):
             if not ExcelLoader._is_formula_cell(cell):
                 continue
@@ -567,14 +712,21 @@ class ExcelMerger:
                 continue
             cid = id(cell)
             if cid in orig_formulas and orig_formulas[cid] == text:
-                new = ExcelMerger._translate_formula_references(
-                    text, tgt_col_map, tgt_row_map
-                )
+                c_map, r_map = tgt_col_map, tgt_row_map
             else:
-                new = ExcelMerger._translate_formula_references(
-                    text, src_col_map, src_row_map
-                )
-            if new != text:
+                c_map, r_map = src_col_map, src_row_map
+            new = ExcelMerger._translate_formula_references(text, c_map, r_map)
+            value_obj = cell.value
+            from openpyxl.worksheet.formula import ArrayFormula
+            if isinstance(value_obj, ArrayFormula):
+                # 数组公式必须保留对象、范围与数组语义；ref 同样要跟随布局
+                ref_text = "=" + str(value_obj.ref).lstrip("=")
+                new_ref = ExcelMerger._translate_formula_references(
+                    ref_text, c_map, r_map
+                )[1:]
+                if new != text or new_ref != value_obj.ref:
+                    cell.value = ArrayFormula(ref=new_ref, text=new)
+            elif new != text:
                 cell.value = new
 
     @staticmethod
@@ -768,15 +920,32 @@ class ExcelMerger:
             if cp.left_col is not None
         ]
         # 同一插入位置的连续新增行要按源行号从大到小插入（理由同右覆盖）
-        for insert_idx, src_row in sorted(
+        ordered_inserts = sorted(
             inserts, key=lambda x: (x[0], x[1]), reverse=True
-        ):
+        )
+        # 左覆盖时目标（右）物理行序可能和左侧对齐序完全不同，不能用
+        # 对齐序号当最终行号。先按实际插入顺序模拟最终行序，再建映射。
+        row_order = list(range(len(right.values)))
+        for insert_idx, src_row in ordered_inserts:
+            row_order.insert(insert_idx, ("left_only", src_row))
+        for insert_idx, src_row in ordered_inserts:
             ExcelMerger.insert_row_to_other(
                 left, src_row, right, insert_idx, 0, col_mapping
             )
+        pos = {item: i for i, item in enumerate(row_order)}
+        src_row_map = {}
+        tgt_row_map = {}
+        for pair in diff_result.aligned_rows:
+            if pair.right_row is not None:
+                src_row_map[pair.left_row] = pos[pair.right_row]
+                tgt_row_map[pair.right_row] = pos[pair.right_row]
+        for item, i in pos.items():
+            if isinstance(item, tuple):
+                src_row_map[item[1]] = i
         ExcelMerger._rewrite_merged_formulas(
             right, diff_result.aligned_rows, aligned_cols, target_map,
             src_is_right=False, orig_formulas=orig_formulas,
+            src_row_map=src_row_map, tgt_row_map=tgt_row_map,
         )
 
     @staticmethod
@@ -794,7 +963,7 @@ class ExcelMerger:
         """
         aligned_cols = diff_result.aligned_cols
         orig_formulas = ExcelMerger._snapshot_formula_texts(left)
-        original_left_rows = len(left.values)
+        original_left_rows = left.worksheet.max_row  # 1-based 行号 = 0-based 追加索引
         aligned_rows = diff_result.aligned_rows
 
         # 先同步右侧独占列，再按对齐索引追加整行
@@ -961,6 +1130,10 @@ class ExcelMerger:
         for min_r, min_c, max_r, max_c in ExcelMerger._find_merged_ranges_for_row(
             source, src_ws_row
         ):
+            # 只复制了一行：源合并区若向下跨越未选中的行，重建会把目标
+            # 相邻记录的值清空。跳过这样的跨选区合并（保留独立原值）。
+            if max_r > src_ws_row:
+                continue
             mapped_cols = ExcelMerger._map_merged_columns(
                 min_c, max_c, col_mapping
             )
@@ -1115,6 +1288,9 @@ class ExcelMerger:
         for min_r, min_c, max_r, max_c in ExcelMerger._find_merged_ranges_for_col(
             source, src_ws_col
         ):
+            # 只复制一列：横向跨到未选列/邻列的合并会清空目标邻格，跳过
+            if min_c != src_ws_col or max_c != src_ws_col:
+                continue
             new_min_col = insert_ws_col
             new_max_col = insert_ws_col + (max_c - min_c)
             new_min_row, new_max_row = min_r, max_r
@@ -1170,9 +1346,28 @@ class ExcelMerger:
             text = ExcelMerger._formula_text(cell)
             if text is None:
                 continue
-            new = ExcelMerger._translate_formula_references(text, None, row_map)
+            new = ExcelMerger._translate_formula_references(
+                text, None, row_map, deleted_rows={target_row_idx}
+            )
             if new != text:
                 cell.value = new
+        wb = target.worksheet.parent
+        if wb is not None:
+            for ws in wb.worksheets:
+                if ws is target.worksheet:
+                    continue
+                for _r, _c, cell in ExcelLoader._iter_cells(ws):
+                    if not ExcelLoader._is_formula_cell(cell):
+                        continue
+                    text = ExcelMerger._formula_text(cell)
+                    if text is None:
+                        continue
+                    new = ExcelMerger._translate_sheet_formula_references(
+                        text, target.worksheet.title, row_map=row_map,
+                        deleted_rows={target_row_idx},
+                    )
+                    if new != text:
+                        cell.value = new
 
     @staticmethod
     def delete_column(target: SheetData, target_col_idx: int) -> None:
@@ -1201,9 +1396,28 @@ class ExcelMerger:
             text = ExcelMerger._formula_text(cell)
             if text is None:
                 continue
-            new = ExcelMerger._translate_formula_references(text, col_map, None)
+            new = ExcelMerger._translate_formula_references(
+                text, col_map, None, deleted_cols={target_col_idx}
+            )
             if new != text:
                 cell.value = new
+        wb = target.worksheet.parent
+        if wb is not None:
+            for ws in wb.worksheets:
+                if ws is target.worksheet:
+                    continue
+                for _r, _c, cell in ExcelLoader._iter_cells(ws):
+                    if not ExcelLoader._is_formula_cell(cell):
+                        continue
+                    text = ExcelMerger._formula_text(cell)
+                    if text is None:
+                        continue
+                    new = ExcelMerger._translate_sheet_formula_references(
+                        text, target.worksheet.title, col_map=col_map,
+                        deleted_cols={target_col_idx},
+                    )
+                    if new != text:
+                        cell.value = new
 
     @staticmethod
     def _append_row(

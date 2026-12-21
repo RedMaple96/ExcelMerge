@@ -217,7 +217,12 @@ class ExcelComparator:
             and cp.left_col is not None and cp.right_col is not None
             and cp.left_col != cp.right_col
         ]
-        if reordered_same:
+        has_row_reorder = any(
+            p.left_row is not None and p.right_row is not None
+            and p.left_row != p.right_row
+            for p in aligned_rows
+        )
+        if reordered_same or has_row_reorder:
             from src.core.merger import ExcelMerger
 
             col_map = {

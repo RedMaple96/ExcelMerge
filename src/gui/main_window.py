@@ -728,9 +728,17 @@ class MainWindow(QMainWindow):
         self.setEnabled(True)
 
     def _track_worker(self, worker) -> None:
-        """登记活动后台线程；线程 finished 后自动移除引用。"""
+        """登记活动后台线程；线程 finished 后由槽按 sender 移除引用。
+
+        不能把 worker 捕获进 lambda（worker → 信号槽 → worker 形成引用环，
+        Qt 信号连接会让已完成的摘要线程长期保留两份 WorkBook）。
+        """
         self._active_workers.add(worker)
-        worker.finished.connect(lambda w=worker: self._active_workers.discard(w))
+        worker.finished.connect(self._on_tracked_worker_finished)
+
+    def _on_tracked_worker_finished(self) -> None:
+        worker = self.sender()
+        self._active_workers.discard(worker)
 
     def _on_workbook_load_failed(self, path: str, err: str) -> None:
         """后台加载失败：与同步路径相同的错误弹窗与提示。"""
@@ -2212,9 +2220,12 @@ class MainWindow(QMainWindow):
         ]
         if not cols:
             return False
-        self._current_col_diff_pos = (
-            self._current_col_diff_pos + step
-        ) % len(cols)
+        if step < 0 and self._current_col_diff_pos < 0:
+            self._current_col_diff_pos = len(cols) - 1
+        else:
+            self._current_col_diff_pos = (
+                self._current_col_diff_pos + step
+            ) % len(cols)
         col = cols[self._current_col_diff_pos]
         cp = self.diff_result.aligned_cols[col]
         for table in (self.left_table, self.right_table):
@@ -2675,6 +2686,8 @@ class MainWindow(QMainWindow):
         old_index = wb.sheetnames.index(name)
         worksheet = wb[name]
         wb.remove(worksheet)
+        # 删表后原表公式引用失效/缓存结果过期：作废全部缓存并要求重算
+        ExcelLoader.invalidate_cached_values(wb)
 
         if side == "left":
             self.left_sheet_data = None
@@ -2933,10 +2946,9 @@ class MainWindow(QMainWindow):
                 successes += 1
 
         if failures:
-            if successes:
-                # 部分行已经真实改动了工作簿：必须刷新界面并标记未保存，
-                # 不能把“部分成功”显示成什么都没发生
-                self._post_merge(side)
+            # 异常可能在写完值、复制样式时才抛出（外层 success 计数还没加），
+            # 因此失败后也要从工作表重新提取并刷新，如实反映已发生的改动
+            self._post_merge(side)
             QMessageBox.critical(
                 self, "复制失败", f"复制行失败 ({failures}/{len(tasks)}):\n{last_exc}"
             )
@@ -3115,8 +3127,7 @@ class MainWindow(QMainWindow):
                 successes += 1
 
         if failures:
-            if successes:
-                self._post_merge(side)  # 如实显示已生效的部分修改
+            self._post_merge(side)  # 如实显示已生效的部分修改
             QMessageBox.critical(
                 self, "复制失败", f"复制列失败 ({failures}/{len(tasks)}):\n{last_exc}"
             )
@@ -3173,6 +3184,25 @@ class MainWindow(QMainWindow):
         side = next(iter(row_resolved.values()))[4]
         aligned_cols = self.diff_result.aligned_cols
         is_left = self._ctx_table is self.left_table
+        aligned_rows = self.diff_result.aligned_rows
+        if is_left:
+            one_col_map = {
+                c.left_col: c.right_col for c in aligned_cols
+                if c.left_col is not None and c.right_col is not None
+            }
+            one_row_map = {
+                p.left_row: p.right_row for p in aligned_rows
+                if p.left_row is not None and p.right_row is not None
+            }
+        else:
+            one_col_map = {
+                c.right_col: c.left_col for c in aligned_cols
+                if c.left_col is not None and c.right_col is not None
+            }
+            one_row_map = {
+                p.right_row: p.left_row for p in aligned_rows
+                if p.left_row is not None and p.right_row is not None
+            }
         failures = 0
         success = 0
         last_exc: Optional[Exception] = None
@@ -3190,19 +3220,32 @@ class MainWindow(QMainWindow):
                 continue
             src_col = cp.left_col if is_left else cp.right_col
             tgt_col = cp.right_col if is_left else cp.left_col
+            src_cell = source.worksheet.cell(
+                row=src_idx + 1, column=src_col + 1
+            )
+            new_formula = None
+            if ExcelLoader._is_formula_cell(src_cell):
+                src_text = getattr(src_cell.value, "text", src_cell.value)
+                if isinstance(src_text, str) and src_text.startswith("="):
+                    new_formula = ExcelMerger._translate_formula_references(
+                        src_text, one_col_map, one_row_map
+                    )
             try:
                 ExcelMerger.copy_single_cell(
                     source, src_idx, src_col, target, tgt_idx,
                     target_col_idx=tgt_col,
                 )
+                if new_formula is not None and new_formula != src_text:
+                    target.worksheet.cell(
+                        row=tgt_idx + 1, column=tgt_col + 1
+                    ).value = new_formula
                 success += 1
             except Exception as exc:  # noqa: BLE001
                 failures += 1
                 last_exc = exc
 
         if failures:
-            if success:
-                self._post_merge(side)  # 部分单元格已生效：刷新显示并标脏
+            self._post_merge(side)  # 部分单元格已生效：刷新显示并标脏
             QMessageBox.critical(
                 self, "复制失败", f"复制单元格失败 ({failures}):\n{last_exc}"
             )
@@ -3582,71 +3625,90 @@ class MainWindow(QMainWindow):
         self._switch_to_sheet(name)
 
     @staticmethod
-    def _rewrite_sheet_references(wb, old_name: str, new_name: str) -> None:
-        """把工作簿内公式（及已命名表达式）中的 old_name! 引用改名为 new_name!。"""
+    def _replace_sheet_refs_in_formula_text(text: str, old_name: str, new_name: str) -> str:
+        """把公式文本中 old_name! 的引用改成 new_name!（大小写不敏感）。"""
         import re
 
         from openpyxl.formula.tokenizer import Tokenizer
 
+        if not isinstance(text, str) or "!" not in text:
+            return text
+        had_equals = text.startswith("=")
+        source_text = text if had_equals else "=" + text
+        try:
+            tokenizer = Tokenizer(source_text)
+        except Exception:  # noqa: BLE001
+            return text
         prefix_re = re.compile(
             r"(?:'(?:[^']|'')+'|[^\s'!,:()+\-*/^&=<>%]+)!"
         )
+        changed = False
 
-        def _change(text: str) -> str:
-            if not isinstance(text, str) or "!" not in text:
-                return text
-            try:
-                tokenizer = Tokenizer(text)
-            except Exception:  # noqa: BLE001
-                return text
-            changed = False
+        def _replace(match):
+            nonlocal changed
+            raw = match.group(0)[:-1]
+            name = (
+                raw[1:-1].replace("''", "'")
+                if len(raw) >= 2 and raw.startswith("'") and raw.endswith("'")
+                else raw
+            )
+            if name.casefold() != old_name.casefold():
+                return match.group(0)
+            changed = True
+            return "'" + new_name.replace("'", "''") + "'!"
 
-            def _replace(match):
-                nonlocal changed
-                raw = match.group(0)[:-1]
-                name = (
-                    raw[1:-1].replace("''", "'")
-                    if len(raw) >= 2 and raw.startswith("'") and raw.endswith("'")
-                    else raw
-                )
-                if name != old_name:
-                    return match.group(0)
-                changed = True
-                return "'" + new_name.replace("'", "''") + "'!"
+        parts = []
+        for token in tokenizer.items:
+            value = token.value
+            if (
+                token.type == "OPERAND"
+                and token.subtype == "RANGE"
+                and "!" in value
+            ):
+                value = prefix_re.sub(_replace, value)
+            parts.append(value)
+        if not changed:
+            return text
+        result = "=" + "".join(parts)
+        return result if had_equals else result[1:]
 
-            parts = []
-            for token in tokenizer.items:
-                value = token.value
-                if (
-                    token.type == "OPERAND"
-                    and token.subtype == "RANGE"
-                    and "!" in value
-                ):
-                    value = prefix_re.sub(_replace, value)
-                parts.append(value)
-            return "=" + "".join(parts) if changed else text
+    @staticmethod
+    def _rewrite_sheet_references(wb, old_name: str, new_name: str) -> None:
+        """只改真实公式（含数组公式）和定义名称，绝不改普通等号文本。"""
+        from openpyxl.worksheet.formula import ArrayFormula
 
+        change = MainWindow._replace_sheet_refs_in_formula_text
         for ws in wb.worksheets:
             for _r, _c, cell in ExcelLoader._iter_cells(ws):
+                if not ExcelLoader._is_formula_cell(cell):
+                    continue
                 value = cell.value
                 text = getattr(value, "text", None)
                 if text is not None:
-                    new_text = _change(text)
+                    new_text = change(text, old_name, new_name)
                     if new_text != text:
-                        cell.value = new_text
+                        if isinstance(value, ArrayFormula):
+                            # 恢复 ArrayFormula 对象及原范围，不能退化为普通公式
+                            cell.value = ArrayFormula(ref=value.ref, text=new_text)
+                        else:
+                            cell.value = new_text
                 elif isinstance(value, str) and value.startswith("="):
-                    new_text = _change(value)
+                    new_text = change(value, old_name, new_name)
                     if new_text != value:
                         cell.value = new_text
-        # 工作表名变了，引用它的公式缓存也不再可信
+        try:
+            for defined_name in wb.defined_names.values():
+                attr_text = getattr(defined_name, "attr_text", None)
+                if isinstance(attr_text, str):
+                    new_attr = change(attr_text, old_name, new_name)
+                    if new_attr != attr_text:
+                        defined_name.attr_text = new_attr
+        except Exception:  # noqa: BLE001
+            pass
         ExcelLoader.invalidate_cached_values(wb)
 
     def _on_tab_sheet_renamed(self, old_name: str, new_name: str) -> None:
-        """底部标签双击重命名 → 校验并同步到两侧 workbook、下拉与公式引用。
-
-        先尝试在所有含旧表的 workbook 上改名；任何一侧失败都回滚已改的
-        workbook 并保持界面原样（标签栏此时尚未改名）。
-        """
+        """底部标签双击重命名 → 校验并同步到两侧 workbook、下拉与公式引用。"""
         if not new_name or new_name == old_name:
             return
         targets = [
@@ -3656,32 +3718,51 @@ class MainWindow(QMainWindow):
         if not targets:
             return
 
-        renamed = []
-        error = None
+        # 预先检查非法字符与大小写不敏感的重复名（避免改到一半才失败）
+        from openpyxl.workbook.child import INVALID_TITLE_REGEX
+
+        if INVALID_TITLE_REGEX.search(new_name) or not new_name.strip():
+            QMessageBox.warning(self, "重命名失败", "工作表名称含非法字符")
+            return
         for wb in targets:
-            try:
-                wb[old_name].title = new_name
-                if new_name not in wb.sheetnames:
-                    raise ValueError("工作簿未接受新表名")
-                renamed.append(wb)
-            except Exception as exc:  # noqa: BLE001
-                error = exc
-                break
-        if error is not None:
-            for wb in renamed:
+            for name in wb.sheetnames:
+                if name != old_name and name.casefold() == new_name.casefold():
+                    QMessageBox.warning(self, "重命名失败", f"名称已存在: {new_name}")
+                    return
+
+        attempted = []
+        error = None
+        try:
+            for wb in targets:
+                ws = wb[old_name]
+                attempted.append((wb, ws))
+                if new_name.casefold() == old_name.casefold() and new_name != old_name:
+                    # openpyxl 的 avoid_duplicate_name 大小写敏感，会把 data 变成
+                    # data1：先临时改一个唯一名，再设置真正的新名
+                    tmp = f"__excelmerge_tmp_{id(ws)}__"
+                    ws.title = tmp
+                    ws.title = new_name
+                else:
+                    ws.title = new_name
+                if ws.title != new_name:
+                    raise ValueError(f"工作簿未接受新表名: {new_name}")
+        except Exception as exc:  # noqa: BLE001
+            error = exc
+            for wb, ws in reversed(attempted):
                 try:
-                    wb[new_name].title = old_name
+                    ws.title = old_name
                 except Exception:  # noqa: BLE001
                     pass
+        if error is not None:
             QMessageBox.warning(self, "重命名失败", f"重命名失败:\n{error}")
             return
 
-        # 所有 workbook 改成功，再提交标签栏、下拉和引用（含公式引用）
+        # 全部 workbook 改成功后再提交标签栏、下拉和公式引用
         self.bottom_bar.rename_tab(old_name, new_name)
         for wb in targets:
             try:
                 self._rewrite_sheet_references(wb, old_name, new_name)
-            except Exception:  # noqa: BLE001 — 引用改写失败不应让改名半途中断
+            except Exception:  # noqa: BLE001
                 pass
 
         for combo in (self.left_sheet_combo, self.right_sheet_combo):
@@ -3697,10 +3778,8 @@ class MainWindow(QMainWindow):
             self.left_sheet_name = new_name
         if self.right_sheet_name == old_name and renamed_right:
             self.right_sheet_name = new_name
-
         if old_name in self._sheet_diff_summary:
             self._sheet_diff_summary[new_name] = self._sheet_diff_summary.pop(old_name)
-
         if renamed_left:
             self._dirty["left"] = True
             self._backup_done["left"] = False

@@ -18,6 +18,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from copy import copy
 from dataclasses import dataclass, field
+from io import BytesIO
 from typing import Dict, List, Optional, Tuple
 from xml.sax.saxutils import escape as _xml_escape
 
@@ -545,6 +546,15 @@ class ExcelLoader:
         directory = os.path.dirname(target) or "."
         tmp_path = None
         tmp_injected = None
+        image_snapshots = []
+        for ws in wb.worksheets:
+            for image in getattr(ws, "_images", []):
+                try:
+                    data = image._data()
+                    image.ref = BytesIO(data)
+                    image_snapshots.append((image, data))
+                except Exception:  # noqa: BLE001
+                    continue
         try:
             tmp_fd, tmp_path = tempfile.mkstemp(
                 suffix=".xlsx", prefix=".excelmerge_", dir=directory
@@ -574,6 +584,13 @@ class ExcelLoader:
             os.replace(tmp_path, target)
             tmp_path = None
         finally:
+            # wb.save 会消耗并关闭 Image.ref 流；恢复为新的 BytesIO，
+            # 让同一工作簿可重试保存/继续另存（含 os.replace 失败后的重试）
+            for image, data in image_snapshots:
+                try:
+                    image.ref = BytesIO(data)
+                except Exception:  # noqa: BLE001
+                    pass
             for leftover in (tmp_path, tmp_injected):
                 if leftover and os.path.exists(leftover):
                     try:

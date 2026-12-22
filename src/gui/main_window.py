@@ -2692,16 +2692,13 @@ class MainWindow(QMainWindow):
         def _refs_sheet(_formula, _target):
             if not isinstance(_formula, str):
                 return False
+            import re as _re
+            from openpyxl.formula.tokenizer import Tokenizer as _Tokenizer
+
             # 先去掉双引号字符串常量（其中出现 Data!A1 不是引用）
             _clean = _re.sub(r'"(?:[^"]|"")*"', "", _formula)
             _esc = _re.escape(_target)
             _q = _re.escape(_target.replace("'", "''"))
-            _pat = _re.compile(
-                r"(?i)(?<!\w)(?:'" + _q + "'|" + _esc + r")!"
-            )
-            # 允许分词器解析失败的溢出引用（如 Data!A1#）；边界按 Unicode 字母数字
-            if _pat.search(_clean):
-                return True
             # 三维引用：Data:End!A1 / End:Data!A1（起始或结束页都算依赖）
             _left = _re.compile(
                 r"(?i)(?<!\w)(?:'" + _q + "'|" + _esc + r")\s*:[^!(),]+!"
@@ -2709,7 +2706,29 @@ class MainWindow(QMainWindow):
             _right = _re.compile(
                 r"(?i):\s*(?:'" + _q + "'|" + _esc + r")\s*!"
             )
-            return bool(_left.search(_clean) or _right.search(_clean))
+            if _left.search(_clean) or _right.search(_clean):
+                return True
+            _txt = _formula if _formula.startswith("=") else "=" + _formula
+            try:
+                _tok = _Tokenizer(_txt)
+            except Exception:  # noqa: BLE001
+                # 解析失败（如溢出引用 Data!A1#）：按 Unicode 词边界兜底
+                _pat = _re.compile(
+                    r"(?i)(?<!\w)(?:'" + _q + "'|" + _esc + r")!"
+                )
+                return bool(_pat.search(_clean))
+            for _t in _tok.items:
+                if (_t.type == "OPERAND" and _t.subtype == "RANGE"
+                        and "!" in _t.value):
+                    for _seg in _t.value.split(":"):
+                        if "!" not in _seg:
+                            continue
+                        _prefix = _seg.rsplit("!", 1)[0].strip()
+                        if _prefix.startswith("'") and _prefix.endswith("'"):
+                            _prefix = _prefix[1:-1].replace("''", "'")
+                        if _prefix.casefold() == _target.casefold():
+                            return True
+            return False
 
         referrers = []
         for _ws in wb.worksheets:
@@ -3103,6 +3122,9 @@ class MainWindow(QMainWindow):
                                         _oc.value = type(_val)(ref=_val.ref, text=_on)
                                     else:
                                         _oc.value = _on
+                        ExcelMerger._translate_workbook_dependencies(
+                            _wb, target.worksheet.title, row_map=_shift
+                        )
                 else:
                     ExcelMerger.delete_row(target, tgt_idx)
             except Exception as exc:  # noqa: BLE001
@@ -3310,6 +3332,7 @@ class MainWindow(QMainWindow):
             (t[3], 0, t[1], "insert", t) for t in insert_tasks
         ] + [(t[3], 1, -1, "delete", t) for t in delete_tasks]
         ops.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        _live_col_map = dict(_copy_col_map)
         for _pos, _tie, _src, kind, task in ops:
             source, src_col, target, tgt_col, _side, _mode = task
             try:
@@ -3346,11 +3369,12 @@ class MainWindow(QMainWindow):
                             elif _nn != _tt:
                                 _cell.value = _nn
                     # 新插入列里从源复制的公式：按源行→目标行的真实映射翻译
-                    _ins_col_map = {
+                    _live_col_map = {
                         _s: _shift_col.get(_t, _t)
-                        for _s, _t in _copy_col_map.items()
+                        for _s, _t in _live_col_map.items()
                     }
-                    _ins_col_map[src_col] = tgt_col
+                    _live_col_map[src_col] = tgt_col
+                    _ins_col_map = _live_col_map
                     _ins_row_map = dict(row_mapping)
                     for _sr, _tr in row_mapping:
                         _scell = source.worksheet.cell(row=_sr + 1, column=src_col + 1)
@@ -3361,6 +3385,9 @@ class MainWindow(QMainWindow):
                             continue
                         _nt = ExcelMerger._translate_formula_references(
                             _stext, _ins_col_map, _ins_row_map
+                        )
+                        _nt = ExcelMerger._translate_sheet_formula_references(
+                            _nt, target.worksheet.title, _ins_col_map, _ins_row_map
                         )
                         if _nt != _stext:
                             target.worksheet.cell(
@@ -3387,6 +3414,9 @@ class MainWindow(QMainWindow):
                                         _oc.value = ArrayFormula(ref=_val0.ref, text=_on)
                                     else:
                                         _oc.value = _on
+                        ExcelMerger._translate_workbook_dependencies(
+                            _wb, target.worksheet.title, col_map=_shift_col
+                        )
                 else:
                     ExcelMerger.delete_column(target, tgt_col)
             except Exception as exc:  # noqa: BLE001

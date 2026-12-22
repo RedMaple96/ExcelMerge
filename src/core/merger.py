@@ -735,7 +735,7 @@ class ExcelMerger:
     @staticmethod
     def _translate_sheet_formula_references(
         formula: str, sheet_name: str, col_map=None, row_map=None,
-        deleted_rows=None, deleted_cols=None,
+        deleted_rows=None, deleted_cols=None, collapse_vertical: bool = False,
     ) -> str:
         """改写指定工作表中公式的跨表引用（只处理 ref! 的坐标）。"""
         if not isinstance(formula, str) or "!" not in formula:
@@ -761,31 +761,62 @@ class ExcelMerger:
             return _p
 
         def _collapse_vertical(_mapped):
-            """同列拆开的引用可安全扩展为连续竖向区域（允许插入行策略）。"""
-            if "," not in _mapped:
+            """同列拆开的引用可安全扩展为连续竖向区域（允许插入行策略，保留 $）。"""
+            _parts = _mapped.split(",")
+            if len(_parts) < 2:
                 return _mapped
-            cells = []
-            for _part in _mapped.split(","):
-                try:
-                    _rr, _cc = coordinate_to_tuple(_part.replace("$", ""))
-                except Exception:  # noqa: BLE001
+            _parsed = []
+            for _part in _parts:
+                _m = re.match(r"^(\$?)([A-Za-z]{1,3})(\$?)(\d+)$", _part.strip())
+                if not _m:
                     return _mapped
-                cells.append((_rr, _cc))
-            _cols = {c for _, c in cells}
-            if len(_cols) == 1:
-                _col = next(iter(_cols))
-                _rows = [r for r, _ in cells]
-                return (
-                    f"{get_column_letter(_col)}{min(_rows)}:"
-                    f"{get_column_letter(_col)}{max(_rows)}"
-                )
-            return _mapped
+                _parsed.append(_m)
+            if len({_m.group(2).upper() for _m in _parsed}) != 1:
+                return _mapped
+            _lo = min(_parsed, key=lambda _m: int(_m.group(4)))
+            _hi = max(_parsed, key=lambda _m: int(_m.group(4)))
+            return (
+                f"{_lo.group(1)}{_lo.group(2)}{_lo.group(3)}{_lo.group(4)}:"
+                f"{_hi.group(1)}{_hi.group(2)}{_hi.group(3)}{_hi.group(4)}"
+            )
+
+        def _split_top_args(_s):
+            _args = []
+            _start = 0
+            _depth = 0
+            _quote = None
+            _i = 0
+            while _i < len(_s):
+                _ch = _s[_i]
+                if _quote:
+                    if _ch == _quote:
+                        if _i + 1 < len(_s) and _s[_i + 1] == _quote:
+                            _i += 1
+                        else:
+                            _quote = None
+                elif _ch in ('"', "'"):
+                    _quote = _ch
+                elif _ch == "(":
+                    _depth += 1
+                elif _ch == ")":
+                    _depth -= 1
+                elif _ch == "," and _depth == 0:
+                    _args.append(_s[_start:_i])
+                    _start = _i + 1
+                _i += 1
+            _args.append(_s[_start:])
+            return _args
+
+        _changed = False
 
         for token in tokenizer.items:
             value = token.value
             _func = ""
             if out:
-                _pt = out[-1].strip()
+                _k = len(out) - 1
+                while _k >= 0 and not out[_k].strip():
+                    _k -= 1
+                _pt = out[_k].strip() if _k >= 0 else ""
                 if _pt.endswith("("):
                     _func = _pt[:-1].strip().upper()
             if token.type == "OPERAND" and token.subtype == "RANGE" and "!" in value:
@@ -799,7 +830,7 @@ class ExcelMerger:
                             "=" + _r1 + ":" + _r2, col_map, row_map,
                             deleted_rows=deleted_rows, deleted_cols=deleted_cols,
                         )[1:]
-                        if _func in ("ROWS", "INDEX"):
+                        if collapse_vertical or _func in ("ROWS", "INDEX", "COUNTIFS"):
                             _mapped = _collapse_vertical(_mapped)
                         value = ",".join(_p1 + "!" + _x for _x in _mapped.split(","))
                 else:
@@ -809,34 +840,83 @@ class ExcelMerger:
                             "=" + ref, col_map, row_map,
                             deleted_rows=deleted_rows, deleted_cols=deleted_cols,
                         )[1:]
-                        if _func in ("ROWS", "INDEX"):
+                        if collapse_vertical or _func in ("ROWS", "INDEX", "COUNTIFS"):
                             _mapped = _collapse_vertical(_mapped)
                         # 范围被拆成多项时每一项都要带表名，否则第二项变成
                         # 本表引用（如 Details!B2,B4 会错读汇总页的 B4）
                         value = ",".join(prefix + "!" + _x for _x in _mapped.split(","))
+            if value != token.value:
+                _changed = True
             out.append(value)
         result = "=" + "".join(out)
 
-        # 带表名的 COUNTIF 被列重排拆开后同样会多参数：改成合法多个 COUNTIF 相加
+        if not _changed:
+            return formula
+
+        # 带表名的 COUNTIF 被拆开后同样多参数：按顶层实参拆分（识别引号/嵌套）改成合法 COUNTIF 相加
         if "COUNTIF(" in result.upper():
+            _masked_strings = []
 
-            def _fix_multi(_m):
-                _args = _m.group(1).split(",")
-                if len(_args) <= 2:
-                    return _m.group(0)
-                if not all(
-                    re.match(r"^(?:.+!)?\$?[A-Za-z]{1,3}\$?[0-9]+$", _x.strip())
-                    for _x in _args[:-1]
-                ):
-                    return _m.group(0)
-                _crit = _args[-1]
-                _joined = "+".join(
-                    f"COUNTIF({_x.strip()},{_crit})" for _x in _args[:-1]
-                )
-                _whole = (_m.start() == 1 and _m.string[_m.end():].strip() == "")
-                return _joined if _whole else "(" + _joined + ")"
+            def _mask_str(_m):
+                _masked_strings.append(_m.group(0))
+                return "\x01" + str(len(_masked_strings) - 1) + "\x01"
 
-            result = re.sub(r"(?i)COUNTIF\(([^()]*)\)", _fix_multi, result)
+            _scan = re.sub(r'"(?:[^"]|"")*"', _mask_str, result)
+            _scan_orig = _scan
+
+            def _rewrite(_txt):
+                _out = []
+                _pos = 0
+                _pat = re.compile(r"(?i)COUNTIF\(")
+                while _pos < len(_txt):
+                    _m = _pat.search(_txt, _pos)
+                    if not _m:
+                        _out.append(_txt[_pos:])
+                        break
+                    _out.append(_txt[_pos:_m.start()])
+                    _j = _m.end()
+                    _depth = 1
+                    _quote = None
+                    while _j < len(_txt) and _depth:
+                        _ch = _txt[_j]
+                        if _quote:
+                            if _ch == _quote:
+                                if _j + 1 < len(_txt) and _txt[_j + 1] == _quote:
+                                    _j += 1
+                                else:
+                                    _quote = None
+                        elif _ch in ('"', "'"):
+                            _quote = _ch
+                        elif _ch == "(":
+                            _depth += 1
+                        elif _ch == ")":
+                            _depth -= 1
+                        _j += 1
+                    if _depth:
+                        _out.append(_txt[_m.start():])
+                        break
+                    _inner = _txt[_m.end():_j - 1]
+                    _args = _split_top_args(_inner)
+                    _ok = len(_args) > 2 and all(
+                        re.match(r"^(?:.+!)?\$?[A-Za-z]{1,3}\$?[0-9]+$", _x.strip())
+                        for _x in _args[:-1]
+                    )
+                    if _ok:
+                        _crit = _args[-1]
+                        _joined = "+".join(
+                            f"COUNTIF({_x.strip()},{_crit})" for _x in _args[:-1]
+                        )
+                        _whole = (_m.start() == 1 and _txt[_j:].strip() == "")
+                        _out.append(_joined if _whole else "(" + _joined + ")")
+                    else:
+                        _out.append(_txt[_m.start():_j])
+                    _pos = _j
+                return "".join(_out)
+
+            _scan = _rewrite(_scan)
+            for _qi, _qs in enumerate(_masked_strings):
+                _scan = _scan.replace("\x01" + str(_qi) + "\x01", _qs)
+            result = _scan
         return result if _had_equals else result[1:]
 
     @staticmethod
@@ -965,36 +1045,85 @@ class ExcelMerger:
                             cell.value = ArrayFormula(ref=_v.ref, text=new)
                         else:
                             cell.value = new
-            # 定义名称与数据验证里的工作表引用也要跟随结构变化
-            try:
-                for _dn in list(wb.defined_names.values()):
-                    _at = getattr(_dn, "attr_text", None)
-                    if isinstance(_at, str) and "!" in _at:
-                        _nat = ExcelMerger._translate_sheet_formula_references(
-                            _at, title, tgt_col_map, tgt_row_map
+            ExcelMerger._translate_workbook_dependencies(
+                wb, title, tgt_col_map, tgt_row_map
+            )
+
+    @staticmethod
+    def _translate_workbook_dependencies(
+        wb, title, col_map=None, row_map=None,
+        deleted_rows=None, deleted_cols=None,
+    ) -> None:
+        """同步工作簿定义名称与数据验证的工作表引用。"""
+        for _dn in list(wb.defined_names.values()):
+            _at = getattr(_dn, "attr_text", None)
+            if isinstance(_at, str) and "!" in _at:
+                _nat = ExcelMerger._translate_sheet_formula_references(
+                    _at, title, col_map, row_map,
+                    deleted_rows=deleted_rows, deleted_cols=deleted_cols,
+                    collapse_vertical=True,
+                )
+                if _nat != _at:
+                    _dn.attr_text = _nat
+        for _ws in wb.worksheets:
+            for _dn in list(getattr(_ws, "defined_names", {}).values()):
+                _at = getattr(_dn, "attr_text", None)
+                if isinstance(_at, str) and "!" in _at:
+                    _nat = ExcelMerger._translate_sheet_formula_references(
+                        _at, title, col_map, row_map,
+                        deleted_rows=deleted_rows, deleted_cols=deleted_cols,
+                        collapse_vertical=True,
+                    )
+                    if _nat != _at:
+                        _dn.attr_text = _nat
+            for _dv in getattr(getattr(_ws, "data_validations", None), "dataValidation", []):
+                for _attr in ("formula1", "formula2"):
+                    _val = getattr(_dv, _attr, None)
+                    if isinstance(_val, str) and "!" in _val:
+                        _nv = ExcelMerger._translate_sheet_formula_references(
+                            _val, title, col_map, row_map,
+                            deleted_rows=deleted_rows, deleted_cols=deleted_cols,
+                            collapse_vertical=True,
                         )
-                        if _nat != _at:
-                            _dn.attr_text = _nat
-                for _ws in wb.worksheets:
-                    for _dn in list(getattr(_ws, "defined_names", {}).values()):
-                        _at = getattr(_dn, "attr_text", None)
-                        if isinstance(_at, str) and "!" in _at:
-                            _nat = ExcelMerger._translate_sheet_formula_references(
-                                _at, title, tgt_col_map, tgt_row_map
-                            )
-                            if _nat != _at:
-                                _dn.attr_text = _nat
-                    for _dv in getattr(getattr(_ws, "data_validations", None), "dataValidation", []):
-                        for _attr in ("formula1", "formula2"):
-                            _val = getattr(_dv, _attr, None)
-                            if isinstance(_val, str) and "!" in _val:
-                                _nv = ExcelMerger._translate_sheet_formula_references(
-                                    _val, title, tgt_col_map, tgt_row_map
-                                )
-                                if _nv != _val:
-                                    setattr(_dv, _attr, _nv)
+                        if _nv != _val:
+                            setattr(_dv, _attr, _nv)
+
+    @staticmethod
+    def _restore_source_merges(source, target, row_map, col_map) -> None:
+        """所有行列插入完成后，按最终映射一次性重建源侧合并区。"""
+        for min_r, min_c, max_r, max_c in source.merged_ranges:
+            mapped_rows = [row_map.get(r - 1) for r in range(min_r, max_r + 1)]
+            mapped_cols = [col_map.get(c - 1) for c in range(min_c, max_c + 1)]
+            if any(x is None for x in mapped_rows) or any(x is None for x in mapped_cols):
+                continue
+            if any(b != a + 1 for a, b in zip(mapped_rows, mapped_rows[1:])):
+                continue
+            if any(b != a + 1 for a, b in zip(mapped_cols, mapped_cols[1:])):
+                continue
+            if mapped_rows[0] != min(mapped_rows) or mapped_cols[0] != min(mapped_cols):
+                continue
+            nr1, nr2 = mapped_rows[0] + 1, mapped_rows[-1] + 1
+            nc1, nc2 = mapped_cols[0] + 1, mapped_cols[-1] + 1
+            conflict = False
+            for rr in range(nr1, nr2 + 1):
+                for cc in range(nc1, nc2 + 1):
+                    if rr == nr1 and cc == nc1:
+                        continue
+                    cell = target.worksheet.cell(row=rr, column=cc)
+                    if (cell.value not in (None, "") or cell.comment is not None
+                            or cell.number_format not in ("General",)):
+                        conflict = True
+                        break
+                if conflict:
+                    break
+            if conflict:
+                continue
+            try:
+                target.worksheet.merge_cells(
+                    start_row=nr1, start_column=nc1, end_row=nr2, end_column=nc2
+                )
             except Exception:  # noqa: BLE001
-                pass
+                continue
 
     @staticmethod
     def _sync_exclusive_columns(
@@ -1065,6 +1194,7 @@ class ExcelMerger:
             ExcelMerger.insert_column_to_other(
                 source, src_col, target, insert_idx, 0, row_mapping,
                 allow_spanning=True, merge_col_map=src_col_to_final,
+                defer_merges=True,
             )
             # 插入使该位置及之后的 target 列整体右移一位，同步修正映射
             for key in list(target_map):
@@ -1148,7 +1278,11 @@ class ExcelMerger:
             ExcelMerger.insert_row_to_other(
                 right, src_row, left, insert_idx, 0, col_mapping,
                 allow_spanning=True, source_row_map=_merge_row_map,
+                defer_merges=True,
             )
+        ExcelMerger._restore_source_merges(
+            right, left, _merge_row_map, dict(col_mapping)
+        )
         ExcelMerger._rewrite_merged_formulas(
             left, diff_result.aligned_rows, aligned_cols, target_map,
             src_is_right=True, orig_formulas=orig_formulas,
@@ -1240,7 +1374,11 @@ class ExcelMerger:
             ExcelMerger.insert_row_to_other(
                 left, src_row, right, insert_idx, 0, col_mapping,
                 allow_spanning=True, source_row_map=src_row_map,
+                defer_merges=True,
             )
+        ExcelMerger._restore_source_merges(
+            left, right, src_row_map, dict(col_mapping)
+        )
         ExcelMerger._rewrite_merged_formulas(
             right, diff_result.aligned_rows, aligned_cols, target_map,
             src_is_right=False, orig_formulas=orig_formulas,
@@ -1369,6 +1507,7 @@ class ExcelMerger:
         col_mapping: Optional[List[Tuple[int, int]]] = None,
         allow_spanning: bool = False,
         source_row_map: Optional[dict] = None,
+        defer_merges: bool = False,
     ) -> int:
         """在 target 指定位置插入新行，并从 source 复制整行值与样式。
 
@@ -1467,7 +1606,7 @@ class ExcelMerger:
                         break
                 if _conflict:
                     break
-            if _conflict:
+            if _conflict or defer_merges:
                 # 映射后的合并区会清掉目标独有的非空值：保留原值，跳过合并
                 continue
             try:
@@ -1555,6 +1694,7 @@ class ExcelMerger:
         row_mapping: Optional[List[Tuple[int, int]]] = None,
         allow_spanning: bool = False,
         merge_col_map: Optional[dict] = None,
+        defer_merges: bool = False,
     ) -> int:
         """在 target 指定位置插入新列，并从 source 复制整列值与样式。
 
@@ -1658,7 +1798,7 @@ class ExcelMerger:
                         break
                 if _conflict:
                     break
-            if _conflict:
+            if _conflict or defer_merges:
                 continue
             try:
                 target.worksheet.merge_cells(
@@ -1734,6 +1874,10 @@ class ExcelMerger:
                             cell.value = ArrayFormula(ref=_v2.ref, text=new)
                         else:
                             cell.value = new
+            ExcelMerger._translate_workbook_dependencies(
+                wb, target.worksheet.title, row_map=row_map,
+                deleted_rows={target_row_idx}
+            )
 
     @staticmethod
     def delete_column(target: SheetData, target_col_idx: int) -> None:
@@ -1796,6 +1940,10 @@ class ExcelMerger:
                             cell.value = ArrayFormula(ref=_v2.ref, text=new)
                         else:
                             cell.value = new
+            ExcelMerger._translate_workbook_dependencies(
+                wb, target.worksheet.title, col_map=col_map,
+                deleted_cols={target_col_idx}
+            )
 
     @staticmethod
     def _append_row(

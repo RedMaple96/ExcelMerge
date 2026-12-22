@@ -827,41 +827,89 @@ class ExcelMerger:
             result = result.replace(key, ref)
 
         if _local_lookup_expansions:
-            def _fix_local_lookup(_m):
-                _fname = _m.group(1).upper()
-                _args = _split_args(_m.group(2))
-                if len(_args) < 3:
-                    return _m.group(0)
-                _carg = _args[1].strip()
-                for _k, _ng, _pre, _ncols in _local_lookup_expansions:
-                    if _k != _fname or _ng != _carg:
-                        continue
-                    try:
-                        _oldidx = int(_args[2].strip())
-                        _pp = _pre.split(",")
-                        if _fname == "VLOOKUP":
-                            if not (1 <= _oldidx <= _ncols):
-                                return _m.group(0)
-                            _chosen = _pp[_oldidx - 1]
-                            _cr, _cc = coordinate_to_tuple(_chosen.replace("$", ""))
-                            _stc = coordinate_to_tuple(_carg.split(":")[0].replace("$", ""))[1]
-                            _newidx = _cc - _stc + 1
-                        else:  # HLOOKUP: row index
-                            _nrows = len(_pp) // _ncols
-                            if not (1 <= _oldidx <= _nrows):
-                                return _m.group(0)
-                            _chosen = _pp[(_oldidx - 1) * _ncols]
-                            _cr, _cc = coordinate_to_tuple(_chosen.replace("$", ""))
-                            _strr = coordinate_to_tuple(_carg.split(":")[0].replace("$", ""))[0]
-                            _newidx = _cr - _strr + 1
-                        if _newidx != _oldidx:
-                            _args[2] = str(_newidx)
-                            return _m.group(0).split("(", 1)[0] + "(" + ",".join(_args) + ")"
-                    except Exception:  # noqa: BLE001
-                        pass
-                    break
-                return _m.group(0)
-            result = re.sub(r"(?i)(VLOOKUP|HLOOKUP)\(([^()]*)\)", _fix_local_lookup, result)
+            _lmasked = []
+
+            def _lmask_fn(_m):
+                _lmasked.append(_m.group(0))
+                return "\x03" + str(len(_lmasked) - 1) + "\x03"
+
+            _ltext = re.sub(r'"(?:[^"]|"")*"', _lmask_fn, result)
+
+            def _fix_local_lookup_scan(_txt):
+                _out = []
+                _pos = 0
+                _pat = re.compile(r"(?i)(VLOOKUP|HLOOKUP)\(")
+                while _pos < len(_txt):
+                    _m = _pat.search(_txt, _pos)
+                    if not _m:
+                        _out.append(_txt[_pos:])
+                        break
+                    _out.append(_txt[_pos:_m.start()])
+                    _j = _m.end()
+                    _depth = 1
+                    _quote = None
+                    while _j < len(_txt) and _depth:
+                        _ch = _txt[_j]
+                        if _quote:
+                            if _ch == _quote:
+                                if _j + 1 < len(_txt) and _txt[_j + 1] == _quote:
+                                    _j += 1
+                                else:
+                                    _quote = None
+                        elif _ch in ('"', "'"):
+                            _quote = _ch
+                        elif _ch == "(":
+                            _depth += 1
+                        elif _ch == ")":
+                            _depth -= 1
+                        _j += 1
+                    if _depth:
+                        _out.append(_txt[_m.start():])
+                        break
+                    _args = _split_args(_txt[_m.end():_j - 1])
+                    _fname = _m.group(1).upper()
+                    _changed = False
+                    if len(_args) >= 3:
+                        _carg = _args[1].strip()
+                        for _k, _ng, _pre, _ncols in _local_lookup_expansions:
+                            if _k != _fname or _ng != _carg:
+                                continue
+                            try:
+                                _oldidx = int(_args[2].strip())
+                                _pp = _pre.split(",")
+                                if _fname == "VLOOKUP":
+                                    if 1 <= _oldidx <= _ncols:
+                                        _chosen = _pp[_oldidx - 1]
+                                        _cr, _cc = coordinate_to_tuple(_chosen.replace("$", ""))
+                                        _stc = coordinate_to_tuple(_carg.split(":")[0].replace("$", ""))[1]
+                                        _newidx = _cc - _stc + 1
+                                        if _newidx != _oldidx:
+                                            _args[2] = str(_newidx)
+                                            _changed = True
+                                else:
+                                    _nrows = len(_pp) // _ncols if _ncols else 0
+                                    if 1 <= _oldidx <= _nrows:
+                                        _chosen = _pp[(_oldidx - 1) * _ncols]
+                                        _cr, _cc = coordinate_to_tuple(_chosen.replace("$", ""))
+                                        _strr = coordinate_to_tuple(_carg.split(":")[0].replace("$", ""))[0]
+                                        _newidx = _cr - _strr + 1
+                                        if _newidx != _oldidx:
+                                            _args[2] = str(_newidx)
+                                            _changed = True
+                            except Exception:  # noqa: BLE001
+                                pass
+                            break
+                    if _changed:
+                        _out.append(_txt[_m.start():_m.end()] + ",".join(_args) + ")")
+                    else:
+                        _out.append(_txt[_m.start():_j])
+                    _pos = _j
+                return "".join(_out)
+
+            _ltext = _fix_local_lookup_scan(_ltext)
+            for _i, _sv in enumerate(_lmasked):
+                _ltext = _ltext.replace("\x03" + str(_i) + "\x03", _sv)
+            result = _ltext
 
         def _rewrite_countif_calls(text):
             """把因范围拆分产生的多参数 COUNTIF 改成等价的多个 COUNTIF 相加。"""
@@ -1522,14 +1570,28 @@ class ExcelMerger:
             for _dv in getattr(getattr(_ws, "data_validations", None), "dataValidation", []):
                 for _attr in ("formula1", "formula2"):
                     _val = getattr(_dv, _attr, None)
-                    if isinstance(_val, str) and "!" in _val:
+                    if not isinstance(_val, str) or not _val:
+                        continue
+                    if "!" in _val:
                         _nv = ExcelMerger._translate_sheet_formula_references(
                             _val, title, col_map, row_map,
                             deleted_rows=deleted_rows, deleted_cols=deleted_cols,
                             collapse_vertical=True,
                         )
-                        if _nv != _val:
-                            setattr(_dv, _attr, _nv)
+                    elif _ws.title == title:
+                        # 本表未限定验证公式也要跟随行列映射；其他工作表的
+                        # 本地引用是各自坐标，不能动。
+                        _srcv = _val if _val.startswith("=") else "=" + _val
+                        _nv = ExcelMerger._translate_formula_references(
+                            _srcv, col_map, row_map,
+                            deleted_rows=deleted_rows, deleted_cols=deleted_cols,
+                        )
+                        if not _val.startswith("="):
+                            _nv = _nv[1:]
+                    else:
+                        continue
+                    if _nv != _val:
+                        setattr(_dv, _attr, _nv)
 
     @staticmethod
     def _restore_source_merges(source, target, row_map, col_map,

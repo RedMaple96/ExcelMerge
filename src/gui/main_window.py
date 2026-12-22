@@ -642,8 +642,10 @@ class MainWindow(QMainWindow):
         self._merge_target_side = "left"
         try:
             self._merge_target_stamp = self._file_stamp(self._merge_target)
+            self._merge_target_was_missing = not os.path.exists(self._merge_target)
         except Exception:  # noqa: BLE001
             self._merge_target_stamp = None
+            self._merge_target_was_missing = False
         self._merge_input_paths = {
             os.path.realpath(left), os.path.realpath(right)
         }
@@ -1907,7 +1909,12 @@ class MainWindow(QMainWindow):
             else:
                 _old = getattr(self, "_merge_target_stamp", None)
             cur = self._file_stamp(path)
-            if _old is None or cur is None or _old == cur:
+            _was_missing = getattr(self, "_merge_target_was_missing", False)
+            if _old is None and _was_missing:
+                # 初始不存在、现在出现了：也是外部修改，必须确认
+                if cur is None:
+                    return False
+            elif _old is None or cur is None or _old == cur:
                 return False
             btn = QMessageBox.question(
                 self, "文件已在外部修改",
@@ -3796,9 +3803,10 @@ class MainWindow(QMainWindow):
                         if _twb is not None:
                             for _dn in _twb.defined_names.values():
                                 _defined_names.add(str(getattr(_dn, "name", "")).casefold())
-                            for _ws in _twb.worksheets:
-                                for _dn in getattr(_ws, "defined_names", {}).values():
-                                    _defined_names.add(str(getattr(_dn, "name", "")).casefold())
+                        # 只有目标工作簿全局与当前目标工作表局部名称在作用域内；
+                        # 其他工作表局部名称在此处不可见，不能当作已有定义。
+                        for _dn in getattr(target.worksheet, "defined_names", {}).values():
+                            _defined_names.add(str(getattr(_dn, "name", "")).casefold())
                         for _tk in _Tok(src_text).items:
                             if not (_tk.type == "OPERAND" and _tk.subtype == "RANGE"):
                                 continue
@@ -3824,6 +3832,10 @@ class MainWindow(QMainWindow):
                                     if (_cidx(_refpart.upper()) - 1) not in one_col_map:
                                         _skip_unmapped = True
                                         _missing_refs.append(_refpart)
+                                elif _re.fullmatch(r"[A-Za-z_\\][A-Za-z0-9_.]*", _refpart):
+                                    # 目标作用域没有该名称：写入会产生 #NAME?
+                                    _skip_unmapped = True
+                                    _missing_refs.append(_refpart)
                     except Exception:  # noqa: BLE001
                         pass
             if _skip_unmapped:

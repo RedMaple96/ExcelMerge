@@ -5,7 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.0.6] - 2026-12-22
+
+### Changed
+
+- **免激活版**：移除启动时在线授权校验、激活对话框依赖及「许可证状态」菜单项，启动后直接进入主窗口，无需授权码或联网验证。
+- 版本号、打包标识与 README 更新为 1.0.6。
 
 ### Fixed
 
@@ -113,3 +118,4 @@ and this project follows [Semantic Versioning](https://semver.org/).
 [1.0.4]: https://github.com/RedMaple96/ExcelMerge/releases/tag/v1.0.4
 [1.0.3]: https://github.com/RedMaple96/ExcelMerge/releases/tag/v1.0.3
 [1.0.5]: https://github.com/RedMaple96/ExcelMerge/releases/tag/v1.0.5
+[1.0.6]: https://github.com/RedMaple96/ExcelMerge/releases/tag/v1.0.6

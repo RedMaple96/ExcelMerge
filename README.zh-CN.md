@@ -6,7 +6,7 @@
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![PySide6](https://img.shields.io/badge/PySide6-6.5%2B-41CD52?style=for-the-badge&logo=qt&logoColor=white)](https://doc.qt.io/qtforpython-6/)
 [![openpyxl](https://img.shields.io/badge/openpyxl-3.1%2B-217346?style=for-the-badge)](https://openpyxl.readthedocs.io/)
-[![版本](https://img.shields.io/badge/version-1.0.5-blue?style=for-the-badge)](./CHANGELOG.md)
+[![版本](https://img.shields.io/badge/version-1.0.6-blue?style=for-the-badge)](./CHANGELOG.md)
 
 ExcelMerge 是一个面向 **Excel 差异比对与合并** 场景的桌面应用（macOS / Windows），适用于加载两个 `.xlsx` 文件、识别行列与单元格级差异、执行覆盖或追加合并，并以可视化方式辅助人工确认。
 
@@ -35,9 +35,10 @@ ExcelMerge 是一个面向 **Excel 差异比对与合并** 场景的桌面应用
 - 底部 Sheet 标签栏支持重命名、右键关闭/关闭其他，箭头按钮右键弹出全部标签快速切换。
 - 深色/浅色主题自适应，支持行号显隐、列宽调整等视图选项。
 
-### 授权与分发
+### 分发
 
 - 提供 macOS / Windows 打包脚本，并附命令行启动脚本用于配置 Git difftool / SourceTree。
+- 本版本无需激活验证，启动后可直接使用。
 
 ## 项目结构
 
@@ -57,15 +58,11 @@ ExcelMerge/
 │   │   ├── diff_birds_eye.py  #   行级鸟瞰图
 │   │   ├── diff_col_birds_eye.py       # 列级鸟瞰图
 │   │   ├── column_settings_dialog.py   # 关键列/忽略列设置
-│   │   ├── license_dialog.py  #   在线激活对话框
 │   │   └── themes.py          #   深色/浅色主题
-│   └── utils/license.py       # 授权校验（在线授权服务需另行部署）
 ├── packaging/                 # macOS / Windows 打包脚本
 ├── scripts/                   # CLI 启动与 Git difftool 配置脚本
 └── tests/                     # 单元测试（约 90 个用例）
 ```
-
-> 注：独立在线授权服务 `excel-activation-server/` 为本地部署目录，未纳入本 Git 仓库；客户端服务地址可用 `EXCEL_MERGE_ACTIVATION_SERVER` 环境变量覆盖。
 
 ## 快速开始
 
@@ -78,7 +75,7 @@ pip install -r requirements.txt
 python main.py
 ```
 
-首次启动需在线激活（授权码），详见应用内激活对话框指引。
+无需激活，直接启动即可使用。
 
 ## 环境依赖
 
@@ -155,7 +152,7 @@ ExcelLoader.save_workbook(left_wb, "merged.xlsx")
 python -m unittest discover -s tests
 ```
 
-覆盖核心模块：比较器、合并器、加载器、字符级 diff、Sheet 匹配、底部标签栏、高亮渲染与授权校验（GUI 交互流程依赖图形环境，未纳入自动化）。
+覆盖核心模块：比较器、合并器、加载器、字符级 diff、Sheet 匹配、底部标签栏、高亮渲染（GUI 交互流程依赖图形环境，未纳入自动化）。
 
 ## 贡献指南
 
@@ -174,4 +171,4 @@ python -m unittest discover -s tests
 
 ## 更新日志
 
-见 [CHANGELOG.md](./CHANGELOG.md)，当前版本 `v1.0.5`（2026-11-20）。
+见 [CHANGELOG.md](./CHANGELOG.md)，当前版本 `v1.0.6`（2026-12-22）。

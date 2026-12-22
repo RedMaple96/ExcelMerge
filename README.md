@@ -6,7 +6,7 @@
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![PySide6](https://img.shields.io/badge/PySide6-6.5%2B-41CD52?style=for-the-badge&logo=qt&logoColor=white)](https://doc.qt.io/qtforpython-6/)
 [![openpyxl](https://img.shields.io/badge/openpyxl-3.1%2B-217346?style=for-the-badge)](https://openpyxl.readthedocs.io/)
-[![Version](https://img.shields.io/badge/version-1.0.5-blue?style=for-the-badge)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.0.6-blue?style=for-the-badge)](./CHANGELOG.md)
 
 ExcelMerge is a desktop application (macOS / Windows) for **Excel diff and merge**: load two `.xlsx` workbooks, identify row/column/cell-level differences, apply overwrite or append merges, and confirm results visually.
 
@@ -35,9 +35,9 @@ ExcelMerge is a desktop application (macOS / Windows) for **Excel diff and merge
 - Bottom sheet tab bar: rename, right-click close/close-others, and an all-sheets quick switcher on the nav arrows.
 - Dark/light theme, toggleable row numbers, adjustable column widths.
 
-### Licensing & Distribution
+### Distribution
 
-- Built-in online license activation (pairs with the standalone [excel-activation-server](./excel-activation-server/README.md)).
+- No activation required; the app is ready to use immediately after launch.
 - macOS/Windows packaging scripts, plus a CLI launcher for Git difftool / SourceTree integration.
 
 ## Project Structure
@@ -58,15 +58,11 @@ ExcelMerge/
 │   │   ├── diff_birds_eye.py  #   row bird's-eye view
 │   │   ├── diff_col_birds_eye.py       # column bird's-eye view
 │   │   ├── column_settings_dialog.py   # key/ignore column settings
-│   │   ├── license_dialog.py  #   activation dialog
 │   │   └── themes.py          #   dark/light themes
-│   └── utils/license.py       # license check (activation server is deployed separately)
 ├── packaging/                 # macOS / Windows build scripts
 ├── scripts/                   # CLI launcher & Git difftool setup
 └── tests/                     # unit tests (~90 cases)
 ```
-
-> Note: the standalone activation server (`excel-activation-server/`) is a local deployment directory and is not included in this Git repository. Point the client at a server with the `EXCEL_MERGE_ACTIVATION_SERVER` environment variable.
 
 ## Quick Start
 
@@ -79,7 +75,7 @@ pip install -r requirements.txt
 python main.py
 ```
 
-Online activation (license code) is required on first launch; see the in-app activation dialog.
+No activation required; launch directly.
 
 ## Requirements
 
@@ -156,7 +152,7 @@ ExcelLoader.save_workbook(left_wb, "merged.xlsx")
 python -m unittest discover -s tests
 ```
 
-Covers comparator, merger, loader, char diff, sheet matching, bottom bar, highlight rendering and license checks (GUI interaction flows require a graphical environment and are not automated).
+Covers comparator, merger, loader, char diff, sheet matching, bottom bar, and highlight rendering (GUI interaction flows require a graphical environment and are not automated).
 
 ## Contributing
 
@@ -175,4 +171,4 @@ Covers comparator, merger, loader, char diff, sheet matching, bottom bar, highli
 
 ## Changelog
 
-See [CHANGELOG.md](./CHANGELOG.md). Current version: `v1.0.5` (2026-11-20).
+See [CHANGELOG.md](./CHANGELOG.md). Current version: `v1.0.6` (2026-12-22).

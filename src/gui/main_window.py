@@ -387,10 +387,6 @@ class MainWindow(QMainWindow):
         self.action_about.triggered.connect(self.about)
         m_help.addAction(self.action_about)
 
-        self.action_license = QAction("许可证状态", self)
-        self.action_license.triggered.connect(self.show_license_status)
-        m_help.addAction(self.action_license)
-
         self.action_shortcuts = QAction("快捷键列表", self)
         self.action_shortcuts.triggered.connect(self.show_shortcuts)
         m_help.addAction(self.action_shortcuts)
@@ -4160,42 +4156,6 @@ class MainWindow(QMainWindow):
             "文件格式：仅支持 Microsoft Excel 2007+ 的 .xlsx 格式。\n"
             "旧版 .xls 文件请先在 Excel 中另存为 .xlsx。",
         )
-
-    def show_license_status(self) -> None:
-        """展示在线授权状态，并支持立即联网校验。"""
-        from src.utils import license
-
-        info = license.activation_info()
-        if info:
-            box = QMessageBox(self)
-            box.setWindowTitle("许可证状态")
-            box.setIcon(QMessageBox.Information)
-            license_code = info.get("licenseCode", "")
-            verify_btn = box.addButton("立即校验", QMessageBox.AcceptRole)
-            close_btn = box.addButton("关闭", QMessageBox.RejectRole)
-            box.setText(
-                f"软件已在线激活\n\n"
-                f"激活时间: {info.get('activatedAtText', '')}\n"
-                f"到期时间: {info.get('expiresAtText', '')}\n"
-                f"最近校验: {info.get('lastVerifiedAtText', '')}\n"
-            )
-            box.setEscapeButton(close_btn)
-            box.exec()
-            if box.clickedButton() is verify_btn:
-                result = license.check_license()
-                if result.get("ok"):
-                    QMessageBox.information(self, "许可证状态", "在线校验通过。")
-                else:
-                    QMessageBox.warning(
-                        self,
-                        "许可证状态",
-                        f"校验未通过: {result.get('reason', '')}\n{result.get('detail', '')}",
-                    )
-        else:
-            QMessageBox.information(
-                self, "许可证状态",
-                "软件未激活。\n\n重启应用后可自助申请 30 天授权码并在线激活。",
-            )
 
     def show_shortcuts(self) -> None:
         QMessageBox.information(

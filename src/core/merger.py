@@ -771,6 +771,20 @@ class ExcelMerger:
                 if not _m:
                     return _mapped
                 _parsed.append(_m)
+            _rcmap = {
+                (int(_m.group(4)), column_index_from_string(_m.group(2))): _m
+                for _m in _parsed
+            }
+            _rset = {r for r, _c in _rcmap}
+            _cset = {c for _r, c in _rcmap}
+            if len(_rcmap) == len(_rset) * len(_cset):
+                _tl = _rcmap.get((min(_rset), min(_cset)))
+                _br = _rcmap.get((max(_rset), max(_cset)))
+                if _tl is not None and _br is not None:
+                    return (
+                        f"{_tl.group(1)}{_tl.group(2)}{_tl.group(3)}{_tl.group(4)}:"
+                        f"{_br.group(1)}{_br.group(2)}{_br.group(3)}{_br.group(4)}"
+                    )
             if len({_m.group(2).upper() for _m in _parsed}) == 1:
                 _lo = min(_parsed, key=lambda _m: int(_m.group(4)))
                 _hi = max(_parsed, key=lambda _m: int(_m.group(4)))
@@ -824,7 +838,7 @@ class ExcelMerger:
                 _nm0 = _tk.value.strip()
                 if _nm0.endswith("("):
                     _nm0 = _nm0[:-1].strip().upper()
-                    if _nm0 == "COUNTIF" and _probe_stack:
+                    if _nm0 == "COUNTIF" and "COUNTIF" in _probe_stack:
                         _nested_countif = True
                     _probe_stack.append(_nm0)
             elif _tk.type == "FUNC" and _tk.subtype == "CLOSE" and _probe_stack:
@@ -854,8 +868,9 @@ class ExcelMerger:
                             _mapped = _collapse_vertical(_mapped)
                         if _fn == "INDEX" and "," in _pre_collapse and "," not in _mapped:
                             try:
-                                if len({coordinate_to_tuple(x.replace("$", ""))[0] for x in _pre_collapse.split(",")}) == 1:
-                                    _index_expansions.append((_p1 + "!" + _mapped, _pre_collapse))
+                                _nc1 = coordinate_to_tuple(_r1.replace("$", ""))[1]
+                                _nc2 = coordinate_to_tuple(_r2.replace("$", ""))[1]
+                                _index_expansions.append((_p1 + "!" + _mapped, _pre_collapse, abs(_nc2 - _nc1) + 1))
                             except Exception:
                                 pass
                         value = ",".join(_p1 + "!" + _x for _x in _mapped.split(","))
@@ -871,8 +886,11 @@ class ExcelMerger:
                             _mapped = _collapse_vertical(_mapped)
                         if _fn == "INDEX" and "," in _pre_collapse and "," not in _mapped:
                             try:
-                                if len({coordinate_to_tuple(x.replace("$", ""))[0] for x in _pre_collapse.split(",")}) == 1:
-                                    _index_expansions.append((prefix + "!" + _mapped, _pre_collapse))
+                                _rp = ref.split(":")
+                                if len(_rp) == 2:
+                                    _nc1 = coordinate_to_tuple(_rp[0].replace("$", ""))[1]
+                                    _nc2 = coordinate_to_tuple(_rp[1].replace("$", ""))[1]
+                                    _index_expansions.append((prefix + "!" + _mapped, _pre_collapse, abs(_nc2 - _nc1) + 1))
                             except Exception:
                                 pass
                         # 范围被拆成多项时每一项都要带表名，否则第二项变成
@@ -888,33 +906,107 @@ class ExcelMerger:
         if not _changed:
             return formula
 
-        # 横向 INDEX 范围扩展后，原列索引要随新物理列位置调整
+        # 范围扩展后，按原索引对应的原始单元格重定位 INDEX 的数值位置参数
         if _index_expansions:
-            def _fix_index_exp(_m):
-                _inner = _m.group(1)
-                _args = _split_top_args(_inner)
-                if len(_args) != 3:
-                    return _m.group(0)
-                for _carg, _pre in _index_expansions:
-                    if _args[0].strip() == _carg:
-                        try:
-                            _cn = int(_args[2].strip())
-                            _preparts = _pre.split(",")
-                            if not (1 <= _cn <= len(_preparts)):
-                                return _m.group(0)
-                            _mcell = _preparts[_cn - 1].replace("$", "")
-                            _cr, _cc = coordinate_to_tuple(_mcell)
-                            _start = coordinate_to_tuple(_carg.split("!")[-1].split(":")[0].replace("$", ""))
-                            _newcn = _cc - _start[1] + 1
-                            if _newcn != _cn:
-                                _args[2] = str(_newcn)
-                                return _m.group(0).split("(", 1)[0] + "(" + ",".join(_args) + ")"
-                        except Exception:  # noqa: BLE001
-                            return _m.group(0)
-                        break
-                return _m.group(0)
+            _imask_strings = []
 
-            result = re.sub(r"(?i)INDEX\(([^()]*)\)", _fix_index_exp, result)
+            def _imask(_m):
+                _imask_strings.append(_m.group(0))
+                return "\x02" + str(len(_imask_strings) - 1) + "\x02"
+
+            _iscan = re.sub(r'"(?:[^"]|"")*"', _imask, result)
+
+            def _eval_num(_expr):
+                _e = _expr.strip()
+                if not _e or not re.fullmatch(r"[0-9\s+\-*/().]+", _e):
+                    return None
+                try:
+                    _v = eval(_e, {"__builtins__": {}}, {})
+                    if isinstance(_v, (int, float)) and int(_v) == _v:
+                        return int(_v)
+                except Exception:  # noqa: BLE001
+                    return None
+                return None
+
+            def _fix_index_scan(_txt):
+                _out = []
+                _pos = 0
+                _pat = re.compile(r"(?i)INDEX\(")
+                while _pos < len(_txt):
+                    _m = _pat.search(_txt, _pos)
+                    if not _m:
+                        _out.append(_txt[_pos:])
+                        break
+                    _out.append(_txt[_pos:_m.start()])
+                    _j = _m.end()
+                    _depth = 1
+                    _quote = None
+                    while _j < len(_txt) and _depth:
+                        _ch = _txt[_j]
+                        if _quote:
+                            if _ch == _quote:
+                                if _j + 1 < len(_txt) and _txt[_j + 1] == _quote:
+                                    _j += 1
+                                else:
+                                    _quote = None
+                        elif _ch in ('"', "'"):
+                            _quote = _ch
+                        elif _ch == "(":
+                            _depth += 1
+                        elif _ch == ")":
+                            _depth -= 1
+                        _j += 1
+                    if _depth:
+                        _out.append(_txt[_m.start():])
+                        break
+                    _inner = _txt[_m.end():_j - 1]
+                    _args = _split_top_args(_inner)
+                    _replaced = False
+                    if len(_args) == 3:
+                        for _carg, _pre, _orig_ncols in _index_expansions:
+                            if _args[0].strip() != _carg:
+                                continue
+                            try:
+                                _pp = _pre.split(",")
+                                _ncols0 = int(_orig_ncols)
+                                if _ncols0 <= 0 or len(_pp) % _ncols0:
+                                    break
+                                _nrows0 = len(_pp) // _ncols0
+                                _cn = _eval_num(_args[2])
+                                _rn = _eval_num(_args[1])
+                                _chosen = None
+                                if _nrows0 == 1 and _cn is not None and 1 <= _cn <= len(_pp):
+                                    _chosen = _pp[_cn - 1]
+                                elif (_rn is not None and _cn is not None
+                                      and 1 <= _rn <= _nrows0 and 1 <= _cn <= _ncols0):
+                                    _chosen = _pp[(_rn - 1) * _ncols0 + (_cn - 1)]
+                                if _chosen is not None:
+                                    _cr, _cc = coordinate_to_tuple(_chosen.replace("$", ""))
+                                    _start = coordinate_to_tuple(
+                                        _carg.split("!")[-1].split(":")[0].replace("$", "")
+                                    )
+                                    _nr = _cr - _start[0] + 1
+                                    _nc = _cc - _start[1] + 1
+                                    if _rn is not None and _nr != _rn:
+                                        _args[1] = str(_nr)
+                                        _replaced = True
+                                    if _cn is not None and _nc != _cn:
+                                        _args[2] = str(_nc)
+                                        _replaced = True
+                            except Exception:  # noqa: BLE001
+                                pass
+                            break
+                    if _replaced:
+                        _out.append(_txt[_m.start():_m.end()] + ",".join(_args) + ")")
+                    else:
+                        _out.append(_txt[_m.start():_j])
+                    _pos = _j
+                return "".join(_out)
+
+            _iscan = _fix_index_scan(_iscan)
+            for _i, _sv in enumerate(_imask_strings):
+                _iscan = _iscan.replace("\x02" + str(_i) + "\x02", _sv)
+            result = _iscan
 
         # 带表名的 COUNTIF 被拆开后同样多参数：按顶层实参拆分（识别引号/嵌套）改成合法 COUNTIF 相加
         if "COUNTIF(" in result.upper():
@@ -1190,7 +1282,9 @@ class ExcelMerger:
                         continue
                     cell = target.worksheet.cell(row=rr, column=cc)
                     if (cell.value not in (None, "") or cell.comment is not None
-                            or cell.number_format not in ("General",)):
+                            or cell.number_format not in ("General",)
+                            or (cell.fill is not None
+                                and getattr(cell.fill, "fill_type", None) not in (None, "none"))):
                         conflict = True
                         break
                 if conflict:
@@ -1539,12 +1633,15 @@ class ExcelMerger:
             new = ExcelMerger._translate_sheet_formula_references(
                 new, left.worksheet.title, _cc, _rr
             )
-            if new != text:
-                from openpyxl.worksheet.formula import ArrayFormula
-                if isinstance(cell.value, ArrayFormula):
-                    cell.value = ArrayFormula(ref=cell.value.ref, text=new)
-                else:
-                    cell.value = new
+            from openpyxl.worksheet.formula import ArrayFormula
+            if isinstance(cell.value, ArrayFormula):
+                _newref = ExcelMerger._translate_formula_references(
+                    "=" + str(cell.value.ref).lstrip("="), _cc, _rr
+                )[1:]
+                if new != text or _newref != cell.value.ref:
+                    cell.value = ArrayFormula(ref=_newref, text=new)
+            elif new != text:
+                cell.value = new
 
         wb = left.worksheet.parent
         if wb is not None:

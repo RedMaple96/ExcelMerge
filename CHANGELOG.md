@@ -9,6 +9,7 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **第十一轮复验（6e3573a）**：COUNTIF 嵌套范围仅按真正的 COUNTIF 内外层判断（外层 SUM/MAX/ABS/IFERROR 不再影响统计范围，wrapper_grid 24/24 一致）；INDEX 参数调整改为平衡括号扫描并跳过字符串、支持 `1+1` 表达式、二维矩形范围和动态行号；追加按锚点布局映射 ArrayFormula 输出区域；矩形范围可连续扩展；合并区冲突检查加入填充色保护。仓库 444 项 OK（3 skipped）。
 - **第十轮复验（cd30ccd）**：追加时只为新增行/列恢复源合并区并排除与既有区域相交（保留已匹配行布局、填充色）；COUNTIF 嵌套仅由真实函数栈判定，等价后缀统计一致（countif_grid 24/24 一致）；追加保留 ArrayFormula 对象及范围；横向 COLUMNS/INDEX、SUMIF、`_xlfn.MAXIFS` 的成组范围连续扩展，并调整横向 INDEX 的列索引。仓库 429 项 OK（3 skipped）。
 - **第九轮复验（3032b32）**：表头评分改用两侧完整宽度，避免数字行抢表头造成追加重复（append_grid 24/24 值、合并恢复）；手动多列插入延迟到最终布局一次翻译并累积/删除列映射（dependent_grid 192/192，混合增删正确）；追加流程同步同表限定引用、跨表引用、定义名称、数据验证并恢复合并区（含 24 组合并）；跨表 COUNTIFS/SUMIFS 及嵌套 COUNTIF 按函数嵌套栈把成组区域扩展为连续范围。仓库 413 项 OK（3 skipped）。
 - **第八轮复验（9b900a9）**：多列手动插入改用累积 live 列映射并在最终布局下一次翻译新/旧公式（192 组双列插列全过）；合并区改为所有行列结构完成后按最终映射一次重建（block_grid 96/96）；跨表 COUNTIF 使用平衡括号/引号感知参数拆分，支持嵌套条件、逗号条件和带逗号表名，COUNTIFS 与 ROWS 空格、$ 绝对标记范围扩展；定义名称/数据验证在手动插行插列与删除行列后同步，列表验证保持单一连续区域；tokenizer 恢复识别带点表名（Old.Data）。仓库 394 项 OK（3 skipped）。

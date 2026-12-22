@@ -743,7 +743,7 @@ class ExcelMerger:
         import re
 
         from openpyxl.formula.tokenizer import Tokenizer
-        from openpyxl.utils import get_column_letter
+        from openpyxl.utils import get_column_letter, column_index_from_string
         from openpyxl.utils.cell import coordinate_to_tuple
 
         _had_equals = formula.startswith("=")
@@ -771,14 +771,21 @@ class ExcelMerger:
                 if not _m:
                     return _mapped
                 _parsed.append(_m)
-            if len({_m.group(2).upper() for _m in _parsed}) != 1:
-                return _mapped
-            _lo = min(_parsed, key=lambda _m: int(_m.group(4)))
-            _hi = max(_parsed, key=lambda _m: int(_m.group(4)))
-            return (
-                f"{_lo.group(1)}{_lo.group(2)}{_lo.group(3)}{_lo.group(4)}:"
-                f"{_hi.group(1)}{_hi.group(2)}{_hi.group(3)}{_hi.group(4)}"
-            )
+            if len({_m.group(2).upper() for _m in _parsed}) == 1:
+                _lo = min(_parsed, key=lambda _m: int(_m.group(4)))
+                _hi = max(_parsed, key=lambda _m: int(_m.group(4)))
+                return (
+                    f"{_lo.group(1)}{_lo.group(2)}{_lo.group(3)}{_lo.group(4)}:"
+                    f"{_hi.group(1)}{_hi.group(2)}{_hi.group(3)}{_hi.group(4)}"
+                )
+            if len({int(_m.group(4)) for _m in _parsed}) == 1:
+                _lo = min(_parsed, key=lambda _m: column_index_from_string(_m.group(2)))
+                _hi = max(_parsed, key=lambda _m: column_index_from_string(_m.group(2)))
+                return (
+                    f"{_lo.group(1)}{_lo.group(2)}{_lo.group(3)}{_lo.group(4)}:"
+                    f"{_hi.group(1)}{_hi.group(2)}{_hi.group(3)}{_hi.group(4)}"
+                )
+            return _mapped
 
         def _split_top_args(_s):
             _args = []
@@ -808,8 +815,20 @@ class ExcelMerger:
             return _args
 
         _changed = False
+        _index_expansions = []
         _func_stack = []
-        _nested_countif = _src.upper().count("COUNTIF(") > 1
+        _nested_countif = False
+        _probe_stack = []
+        for _tk in tokenizer.items:
+            if _tk.type == "FUNC" and _tk.subtype == "OPEN":
+                _nm0 = _tk.value.strip()
+                if _nm0.endswith("("):
+                    _nm0 = _nm0[:-1].strip().upper()
+                    if _nm0 == "COUNTIF" and _probe_stack:
+                        _nested_countif = True
+                    _probe_stack.append(_nm0)
+            elif _tk.type == "FUNC" and _tk.subtype == "CLOSE" and _probe_stack:
+                _probe_stack.pop()
 
         for token in tokenizer.items:
             value = token.value
@@ -818,6 +837,7 @@ class ExcelMerger:
                 if _nm.endswith("("):
                     _func_stack.append(_nm[:-1].strip().upper())
             _func = _func_stack[-1] if _func_stack else ""
+            _fn = _func.rsplit(".", 1)[-1]
             if token.type == "OPERAND" and token.subtype == "RANGE" and "!" in value:
                 _segs = value.split(":")
                 if len(_segs) == 2 and "!" in _segs[0] and "!" in _segs[1]:
@@ -829,8 +849,15 @@ class ExcelMerger:
                             "=" + _r1 + ":" + _r2, col_map, row_map,
                             deleted_rows=deleted_rows, deleted_cols=deleted_cols,
                         )[1:]
-                        if (collapse_vertical or _func in ("ROWS", "INDEX", "COUNTIFS", "SUMIFS", "AVERAGEIFS", "MINIFS", "MAXIFS") or (_func == "COUNTIF" and _nested_countif)):
+                        _pre_collapse = _mapped
+                        if (collapse_vertical or _fn in ("ROWS", "COLUMNS", "INDEX", "COUNTIFS", "SUMIFS", "AVERAGEIFS", "MINIFS", "MAXIFS", "SUMIF") or (_fn == "COUNTIF" and _nested_countif)):
                             _mapped = _collapse_vertical(_mapped)
+                        if _fn == "INDEX" and "," in _pre_collapse and "," not in _mapped:
+                            try:
+                                if len({coordinate_to_tuple(x.replace("$", ""))[0] for x in _pre_collapse.split(",")}) == 1:
+                                    _index_expansions.append((_p1 + "!" + _mapped, _pre_collapse))
+                            except Exception:
+                                pass
                         value = ",".join(_p1 + "!" + _x for _x in _mapped.split(","))
                 else:
                     prefix, ref = value.rsplit("!", 1)
@@ -839,8 +866,15 @@ class ExcelMerger:
                             "=" + ref, col_map, row_map,
                             deleted_rows=deleted_rows, deleted_cols=deleted_cols,
                         )[1:]
-                        if (collapse_vertical or _func in ("ROWS", "INDEX", "COUNTIFS", "SUMIFS", "AVERAGEIFS", "MINIFS", "MAXIFS") or (_func == "COUNTIF" and _nested_countif)):
+                        _pre_collapse = _mapped
+                        if (collapse_vertical or _fn in ("ROWS", "COLUMNS", "INDEX", "COUNTIFS", "SUMIFS", "AVERAGEIFS", "MINIFS", "MAXIFS", "SUMIF") or (_fn == "COUNTIF" and _nested_countif)):
                             _mapped = _collapse_vertical(_mapped)
+                        if _fn == "INDEX" and "," in _pre_collapse and "," not in _mapped:
+                            try:
+                                if len({coordinate_to_tuple(x.replace("$", ""))[0] for x in _pre_collapse.split(",")}) == 1:
+                                    _index_expansions.append((prefix + "!" + _mapped, _pre_collapse))
+                            except Exception:
+                                pass
                         # 范围被拆成多项时每一项都要带表名，否则第二项变成
                         # 本表引用（如 Details!B2,B4 会错读汇总页的 B4）
                         value = ",".join(prefix + "!" + _x for _x in _mapped.split(","))
@@ -853,6 +887,34 @@ class ExcelMerger:
 
         if not _changed:
             return formula
+
+        # 横向 INDEX 范围扩展后，原列索引要随新物理列位置调整
+        if _index_expansions:
+            def _fix_index_exp(_m):
+                _inner = _m.group(1)
+                _args = _split_top_args(_inner)
+                if len(_args) != 3:
+                    return _m.group(0)
+                for _carg, _pre in _index_expansions:
+                    if _args[0].strip() == _carg:
+                        try:
+                            _cn = int(_args[2].strip())
+                            _preparts = _pre.split(",")
+                            if not (1 <= _cn <= len(_preparts)):
+                                return _m.group(0)
+                            _mcell = _preparts[_cn - 1].replace("$", "")
+                            _cr, _cc = coordinate_to_tuple(_mcell)
+                            _start = coordinate_to_tuple(_carg.split("!")[-1].split(":")[0].replace("$", ""))
+                            _newcn = _cc - _start[1] + 1
+                            if _newcn != _cn:
+                                _args[2] = str(_newcn)
+                                return _m.group(0).split("(", 1)[0] + "(" + ",".join(_args) + ")"
+                        except Exception:  # noqa: BLE001
+                            return _m.group(0)
+                        break
+                return _m.group(0)
+
+            result = re.sub(r"(?i)INDEX\(([^()]*)\)", _fix_index_exp, result)
 
         # 带表名的 COUNTIF 被拆开后同样多参数：按顶层实参拆分（识别引号/嵌套）改成合法 COUNTIF 相加
         if "COUNTIF(" in result.upper():
@@ -1090,7 +1152,8 @@ class ExcelMerger:
                             setattr(_dv, _attr, _nv)
 
     @staticmethod
-    def _restore_source_merges(source, target, row_map, col_map) -> None:
+    def _restore_source_merges(source, target, row_map, col_map,
+                              restrict_new_rows=None, restrict_new_cols=None) -> None:
         """所有行列插入完成后，按最终映射一次性重建源侧合并区。"""
         for min_r, min_c, max_r, max_c in source.merged_ranges:
             mapped_rows = [row_map.get(r - 1) for r in range(min_r, max_r + 1)]
@@ -1103,8 +1166,23 @@ class ExcelMerger:
                 continue
             if mapped_rows[0] != min(mapped_rows) or mapped_cols[0] != min(mapped_cols):
                 continue
+            if restrict_new_rows is not None or restrict_new_cols is not None:
+                _touched = (
+                    (restrict_new_rows and any(r in restrict_new_rows for r in mapped_rows))
+                    or (restrict_new_cols and any(c in restrict_new_cols for c in mapped_cols))
+                )
+                if not _touched:
+                    continue
             nr1, nr2 = mapped_rows[0] + 1, mapped_rows[-1] + 1
             nc1, nc2 = mapped_cols[0] + 1, mapped_cols[-1] + 1
+            _overlap = False
+            for _mr in list(target.worksheet.merged_cells.ranges):
+                if not (_mr.max_row < nr1 or _mr.min_row > nr2
+                        or _mr.max_col < nc1 or _mr.min_col > nc2):
+                    _overlap = True
+                    break
+            if _overlap:
+                continue
             conflict = False
             for rr in range(nr1, nr2 + 1):
                 for cc in range(nc1, nc2 + 1):
@@ -1462,7 +1540,11 @@ class ExcelMerger:
                 new, left.worksheet.title, _cc, _rr
             )
             if new != text:
-                cell.value = new
+                from openpyxl.worksheet.formula import ArrayFormula
+                if isinstance(cell.value, ArrayFormula):
+                    cell.value = ArrayFormula(ref=cell.value.ref, text=new)
+                else:
+                    cell.value = new
 
         wb = left.worksheet.parent
         if wb is not None:
@@ -1479,12 +1561,23 @@ class ExcelMerger:
                         text, left.worksheet.title, tgt_col_map, tgt_row_map
                     )
                     if new != text:
-                        cell.value = new
+                        from openpyxl.worksheet.formula import ArrayFormula
+                        if isinstance(cell.value, ArrayFormula):
+                            cell.value = ArrayFormula(ref=cell.value.ref, text=new)
+                        else:
+                            cell.value = new
             ExcelMerger._translate_workbook_dependencies(
                 wb, left.worksheet.title, tgt_col_map, tgt_row_map
             )
+        new_rows_for_merge = set(right_only_final_rows.values())
+        new_cols_for_merge = {
+            target_map[i] for i, cp in enumerate(aligned_cols)
+            if cp.left_col is None
+        }
         ExcelMerger._restore_source_merges(
-            right, left, src_row_map, dict(col_mapping)
+            right, left, src_row_map, dict(col_mapping),
+            restrict_new_rows=new_rows_for_merge,
+            restrict_new_cols=new_cols_for_merge,
         )
 
     @staticmethod

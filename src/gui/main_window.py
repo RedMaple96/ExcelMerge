@@ -2687,24 +2687,20 @@ class MainWindow(QMainWindow):
         worksheet = wb[name]
         # 被其他工作表公式/定义名称/数据验证引用的明细页不能悄悄删掉
         # 产生 #REF!/残留旧缓存：用 tokenizer 精确识别（不误伤 OldData! 或字符串）。
-        from openpyxl.formula.tokenizer import Tokenizer as _Tokenizer
+        import re as _re
 
         def _refs_sheet(_formula, _target):
-            if not isinstance(_formula, str) or "!" not in _formula:
+            if not isinstance(_formula, str):
                 return False
-            _txt = _formula if _formula.startswith("=") else "=" + _formula
-            try:
-                _tok = _Tokenizer(_txt)
-            except Exception:  # noqa: BLE001
-                return False
-            for _t in _tok.items:
-                if _t.type == "OPERAND" and _t.subtype == "RANGE" and "!" in _t.value:
-                    _prefix = _t.value.rsplit("!", 1)[0].strip()
-                    if _prefix.startswith("'") and _prefix.endswith("'"):
-                        _prefix = _prefix[1:-1].replace("''", "'")
-                    if _prefix.casefold() == _target.casefold():
-                        return True
-            return False
+            # 先去掉双引号字符串常量（其中出现 Data!A1 不是引用）
+            _clean = _re.sub(r'"(?:[^"]|"")*"', "", _formula)
+            _esc = _re.escape(_target)
+            _q = _re.escape(_target.replace("'", "''"))
+            _pat = _re.compile(
+                r"(?i)(?<![A-Za-z0-9_])(?:'" + _q + "'|" + _esc + r")!"
+            )
+            # 允许分词器解析失败的溢出引用（如 Data!A1#）；只做精确名称边界匹配
+            return _pat.search(_clean) is not None
 
         referrers = []
         for _ws in wb.worksheets:
@@ -2720,6 +2716,8 @@ class MainWindow(QMainWindow):
             if _refs_sheet(getattr(_dn, "attr_text", ""), name):
                 referrers.append("定义名称 " + str(getattr(_dn, "name", "")))
         for _ws in wb.worksheets:
+            if _ws is worksheet:
+                continue  # 随本页一起删除的局部名称/验证不算外部依赖
             for _dn in list(getattr(_ws, "defined_names", {}).values()):
                 if _refs_sheet(getattr(_dn, "attr_text", ""), name):
                     referrers.append("定义名称 " + str(getattr(_dn, "name", "")))
@@ -3064,6 +3062,27 @@ class MainWindow(QMainWindow):
                                 target.worksheet.cell(
                                     row=tgt_idx + 1, column=_tc + 1
                                 ).value = _nt
+                    # 手动插行也要同步其他表的跨表引用（如 =Details!B3）
+                    _wb = target.worksheet.parent
+                    if _wb is not None:
+                        for _ws in _wb.worksheets:
+                            if _ws is target.worksheet:
+                                continue
+                            for _rr, _cc, _oc in ExcelLoader._iter_cells(_ws):
+                                if not ExcelLoader._is_formula_cell(_oc):
+                                    continue
+                                _ot = ExcelMerger._formula_text(_oc)
+                                if not _ot or "!" not in _ot:
+                                    continue
+                                _on = ExcelMerger._translate_sheet_formula_references(
+                                    _ot, target.worksheet.title, row_map=_shift
+                                )
+                                if _on != _ot:
+                                    _val = _oc.value
+                                    if type(_val).__name__ == "ArrayFormula":
+                                        _oc.value = type(_val)(ref=_val.ref, text=_on)
+                                    else:
+                                        _oc.value = _on
                 else:
                     ExcelMerger.delete_row(target, tgt_idx)
             except Exception as exc:  # noqa: BLE001
@@ -3287,14 +3306,40 @@ class MainWindow(QMainWindow):
                         source, src_col, target, tgt_col, 0, row_mapping
                     )
                     # 插入列使原列右移：旧公式中的列引用也 +1（与 Excel 一致）
+                    from openpyxl.worksheet.formula import ArrayFormula
                     for _rr, _cc, _cell in ExcelLoader._iter_cells(target.worksheet):
                         if id(_cell) not in _old_formula_ids or not ExcelLoader._is_formula_cell(_cell):
                             continue
                         _tt = ExcelMerger._formula_text(_cell)
                         if _tt:
                             _nn = ExcelMerger._translate_formula_references(_tt, _shift_col, None)
-                            if _nn != _tt:
+                            _val = _cell.value
+                            if isinstance(_val, ArrayFormula):
+                                _nref = ExcelMerger._translate_formula_references(
+                                    "=" + str(_val.ref).lstrip("="), _shift_col, None
+                                )[1:]
+                                if _nn != _tt or _nref != _val.ref:
+                                    _cell.value = ArrayFormula(ref=_nref, text=_nn)
+                            elif _nn != _tt:
                                 _cell.value = _nn
+                    # 新插入列里从源复制的公式：按源行→目标行的真实映射翻译
+                    _ins_col_map = dict(_copy_col_map)
+                    _ins_col_map[src_col] = tgt_col
+                    _ins_row_map = dict(row_mapping)
+                    for _sr, _tr in row_mapping:
+                        _scell = source.worksheet.cell(row=_sr + 1, column=src_col + 1)
+                        if not ExcelLoader._is_formula_cell(_scell):
+                            continue
+                        _stext = ExcelMerger._formula_text(_scell)
+                        if not _stext:
+                            continue
+                        _nt = ExcelMerger._translate_formula_references(
+                            _stext, _ins_col_map, _ins_row_map
+                        )
+                        if _nt != _stext:
+                            target.worksheet.cell(
+                                row=_tr + 1, column=tgt_col + 1
+                            ).value = _nt
                 else:
                     ExcelMerger.delete_column(target, tgt_col)
             except Exception as exc:  # noqa: BLE001

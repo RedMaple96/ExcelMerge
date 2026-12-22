@@ -468,9 +468,12 @@ class ExcelMerger:
                 r2 = int(mb.group(4)) - 1
             except Exception:  # noqa: BLE001
                 return value
-            if c1 > c2 or r1 > r2:
-                # 倒序范围本身就不寻常；交给调用处，不按排序改变含义
-                return value
+            if c1 > c2:
+                c1, c2 = c2, c1
+                ma, mb = mb, ma
+            if r1 > r2:
+                r1, r2 = r2, r1
+                ma, mb = mb, ma
             mapped = []
             for rr in range(r1, r2 + 1):
                 if deleted_rows and rr in deleted_rows:
@@ -502,11 +505,14 @@ class ExcelMerger:
                 and len(mapped) == len(cols) * len(rows)
             )
             if contiguous_box and mapped == expected_rect:
-                # 仍是同一方向的连续矩形：逐端点映射，保留各自的 $ 标记
-                a = _map_single(parts[0])
-                b = _map_single(parts[1])
-                if a is not None and b is not None:
-                    return a + ":" + b
+                # 由存活坐标重建边界（删除首/末端点时不能拼入 #REF!），
+                # 同时沿用原始首尾端点的 $ 绝对标记。
+                return (
+                    f"{ma.group(1)}{get_column_letter(cols[0] + 1)}"
+                    f"{ma.group(3)}{rows[0] + 1}:"
+                    f"{mb.group(1)}{get_column_letter(cols[-1] + 1)}"
+                    f"{mb.group(3)}{rows[-1] + 1}"
+                )
             # 被列重排拆成不连续集合：逐格列出；两端 $ 标记一致时沿用
             ca = ma.group(1) if ma.group(1) == mb.group(1) else ""
             ra = ma.group(3) if ma.group(3) == mb.group(3) else ""
@@ -583,31 +589,45 @@ class ExcelMerger:
         def _fix_index(m):
             args = _split_args(m.group(1))
             if len(args) == 3 and ":" in args[0]:
+                p1, p2 = args[0].strip().split(":")
+                ma = ref_re.match(p1); mb = ref_re.match(p2)
+                if not ma or not mb:
+                    return m.group(0)
+                c1 = column_index_from_string(ma.group(2).upper()) - 1
+                r1 = int(ma.group(4)) - 1
+                c2 = column_index_from_string(mb.group(2).upper()) - 1
+                r2 = int(mb.group(4)) - 1
+                if c1 > c2 or r1 > r2:
+                    return m.group(0)
+                ncols = c2 - c1 + 1
+                nrows = r2 - r1 + 1
+                ordered = _mapped_ordered(args[0].strip())
+                if not ordered:
+                    return m.group(0)
+                _ca = "$" if (ma.group(1) == "$" or mb.group(1) == "$") else ""
+                _ra = "$" if (ma.group(3) == "$" or mb.group(3) == "$") else ""
+
+                def _fmt_ref(mc, mr):
+                    return f"{_ca}{get_column_letter(mc + 1)}{_ra}{mr + 1}"
+
                 try:
                     rn = int(args[1].strip()); cn = int(args[2].strip())
-                    p1, p2 = args[0].strip().split(":")
-                    ma = ref_re.match(p1); mb = ref_re.match(p2)
-                    if not ma or not mb:
-                        return m.group(0)
-                    c1 = column_index_from_string(ma.group(2).upper()) - 1
-                    r1 = int(ma.group(4)) - 1
-                    c2 = column_index_from_string(mb.group(2).upper()) - 1
-                    r2 = int(mb.group(4)) - 1
-                    if c1 > c2 or r1 > r2:
-                        return m.group(0)
-                    ncols = c2 - c1 + 1
-                    nrows = r2 - r1 + 1
                     if not (1 <= rn <= nrows and 1 <= cn <= ncols):
                         return m.group(0)
-                    ordered = _mapped_ordered(args[0].strip())
-                    if not ordered:
-                        return m.group(0)
                     mc, mr = ordered[(rn - 1) * ncols + (cn - 1)]
-                    ref = f"{get_column_letter(mc + 1)}{mr + 1}"
+                    ref = _fmt_ref(mc, mr)
                     key = f"__EM_IDX_{len(_placeholders)}__"
                     _placeholders[key] = ref
                     return key
-                except Exception:  # noqa: BLE001
+                except ValueError:
+                    # 位置参数是动态引用：不能把拆开的多个区域当作多个位置
+                    # 参数。单行数组且行号=1 时改写为等价的 CHOOSE(动态列,...)。
+                    if args[1].strip() == "1" and nrows == 1 and len(ordered) == ncols:
+                        choices = ",".join(_fmt_ref(mc, mr) for mc, mr in ordered)
+                        expr = f"CHOOSE({args[2].strip()},{choices})"
+                        key = f"__EM_IDX_{len(_placeholders)}__"
+                        _placeholders[key] = expr
+                        return key
                     return m.group(0)
             return m.group(0)
 
@@ -676,7 +696,7 @@ class ExcelMerger:
                 if (
                     len(args) > 2
                     and all(
-                        re.match(r"^[A-Za-z]{1,3}[0-9]+$", x.strip())
+                        re.match(r"^\$?[A-Za-z]{1,3}\$?[0-9]+$", x.strip())
                         for x in args[:-1]
                     )
                 ):
@@ -684,16 +704,27 @@ class ExcelMerger:
                     _joined = "+".join(
                         f"COUNTIF({x.strip()},{crit})" for x in args[:-1]
                     )
-                    # 整条公式就是 COUNTIF 时不需要额外括号（保留旧样本原式）；
-                    # 在乘除等上下文里必须加括号，避免只作用于第一项。
-                    out.append(_joined if m.start() == 1 else "(" + _joined + ")")
+                    # 只有 COUNTIF 调用本身就等于整条公式时才不加括号；
+                    # 前面或后面有乘除等运算符时必须加括号，保证作用在总和上。
+                    _whole = (m.start() == 1 and text[j:].strip() == "")
+                    out.append(_joined if _whole else "(" + _joined + ")")
                 else:
                     out.append(text[m.start():j])
                 pos = j
             return "".join(out)
 
         if "COUNTIF(" in result.upper():
-            result = _rewrite_countif_calls(result)
+            _q = []
+
+            def _mask_q(mm):
+                _q.append(mm.group(0))
+                return "\x01" + str(len(_q) - 1) + "\x01"
+
+            _mres = re.sub(r'"(?:[^"]|"")*"', _mask_q, result)
+            _mres = _rewrite_countif_calls(_mres)
+            for _qi, _qs in enumerate(_q):
+                _mres = _mres.replace("\x01" + str(_qi) + "\x01", _qs)
+            result = _mres
         return result
 
     @staticmethod
@@ -710,19 +741,37 @@ class ExcelMerger:
         except Exception:  # noqa: BLE001
             return formula
         out = []
+
+        def _norm(_p):
+            _p = _p.strip()
+            if _p.startswith("'") and _p.endswith("'"):
+                _p = _p[1:-1].replace("''", "'")
+            return _p
+
         for token in tokenizer.items:
             value = token.value
             if token.type == "OPERAND" and token.subtype == "RANGE" and "!" in value:
-                prefix, ref = value.rsplit("!", 1)
-                plain = prefix
-                if plain.startswith("'") and plain.endswith("'"):
-                    plain = plain[1:-1].replace("''", "'")
-                if plain.casefold() == sheet_name.casefold():
-                    mapped = ExcelMerger._translate_formula_references(
-                        "=" + ref, col_map, row_map,
-                        deleted_rows=deleted_rows, deleted_cols=deleted_cols,
-                    )[1:]
-                    value = prefix + "!" + mapped
+                _segs = value.split(":")
+                if len(_segs) == 2 and "!" in _segs[0] and "!" in _segs[1]:
+                    _p1, _r1 = _segs[0].rsplit("!", 1)
+                    _p2, _r2 = _segs[1].rsplit("!", 1)
+                    if (_norm(_p1).casefold() == sheet_name.casefold()
+                            and _norm(_p2).casefold() == sheet_name.casefold()):
+                        _mapped = ExcelMerger._translate_formula_references(
+                            "=" + _r1 + ":" + _r2, col_map, row_map,
+                            deleted_rows=deleted_rows, deleted_cols=deleted_cols,
+                        )[1:]
+                        value = ",".join(_p1 + "!" + _x for _x in _mapped.split(","))
+                else:
+                    prefix, ref = value.rsplit("!", 1)
+                    if _norm(prefix).casefold() == sheet_name.casefold():
+                        _mapped = ExcelMerger._translate_formula_references(
+                            "=" + ref, col_map, row_map,
+                            deleted_rows=deleted_rows, deleted_cols=deleted_cols,
+                        )[1:]
+                        # 范围被拆成多项时每一项都要带表名，否则第二项变成
+                        # 本表引用（如 Details!B2,B4 会错读汇总页的 B4）
+                        value = ",".join(prefix + "!" + _x for _x in _mapped.split(","))
             out.append(value)
         return "=" + "".join(out)
 
@@ -764,6 +813,8 @@ class ExcelMerger:
         - 目标原有公式：按 target 原坐标 -> 最终坐标 改写
         - 从源复制的公式：按 source 原坐标 -> 最终 target 坐标 改写
         """
+        from openpyxl.worksheet.formula import ArrayFormula
+
         src_col_map = {}
         tgt_col_map = {}
         for i, cp in enumerate(aligned_cols):
@@ -781,6 +832,14 @@ class ExcelMerger:
                     src_row_map[sr] = i
                 if tr is not None:
                     tgt_row_map[tr] = i
+        _src_ident = (
+            all(k == v for k, v in src_col_map.items())
+            and all(k == v for k, v in src_row_map.items())
+        )
+        _tgt_ident = (
+            all(k == v for k, v in tgt_col_map.items())
+            and all(k == v for k, v in tgt_row_map.items())
+        )
         for _r, _c, cell in ExcelLoader._iter_cells(target.worksheet):
             if not ExcelLoader._is_formula_cell(cell):
                 continue
@@ -796,7 +855,17 @@ class ExcelMerger:
                 c_map, r_map = tgt_col_map, tgt_row_map
             else:
                 c_map, r_map = src_col_map, src_row_map
-            new = ExcelMerger._translate_formula_references(text, c_map, r_map)
+            _identity = (
+                (c_map is src_col_map and _src_ident)
+                or (c_map is tgt_col_map and _tgt_ident)
+            )
+            new = text if _identity else ExcelMerger._translate_formula_references(
+                text, c_map, r_map
+            )
+            if "!" in new:
+                new = ExcelMerger._translate_sheet_formula_references(
+                    new, target.worksheet.title, c_map, r_map
+                )
             value_obj = cell.value
             from openpyxl.worksheet.formula import ArrayFormula
             if isinstance(value_obj, ArrayFormula):
@@ -827,7 +896,11 @@ class ExcelMerger:
                         text, title, tgt_col_map, tgt_row_map
                     )
                     if new != text:
-                        cell.value = new
+                        _v = cell.value
+                        if isinstance(_v, ArrayFormula):
+                            cell.value = ArrayFormula(ref=_v.ref, text=new)
+                        else:
+                            cell.value = new
 
     @staticmethod
     def _sync_exclusive_columns(
@@ -1256,6 +1329,19 @@ class ExcelMerger:
             min_c, max_c = mapped_cols
             new_min_row = insert_ws_row
             new_max_row = insert_ws_row + (max_r - min_r)
+            _conflict = False
+            for _rr in range(new_min_row, new_max_row + 1):
+                for _cc in range(min_c, max_c + 1):
+                    if _rr == new_min_row and _cc == min_c:
+                        continue
+                    if target.worksheet.cell(row=_rr, column=_cc).value not in (None, ""):
+                        _conflict = True
+                        break
+                if _conflict:
+                    break
+            if _conflict:
+                # 映射后的合并区会清掉目标独有的非空值：保留原值，跳过合并
+                continue
             try:
                 target.worksheet.merge_cells(
                     start_row=new_min_row,
@@ -1419,6 +1505,18 @@ class ExcelMerger:
                     continue
                 new_min_row = mapped_rows[0] + 1
                 new_max_row = mapped_rows[-1] + 1
+            _conflict = False
+            for _rr in range(new_min_row, new_max_row + 1):
+                for _cc in range(new_min_col, new_max_col + 1):
+                    if _rr == new_min_row and _cc == new_min_col:
+                        continue
+                    if target.worksheet.cell(row=_rr, column=_cc).value not in (None, ""):
+                        _conflict = True
+                        break
+                if _conflict:
+                    break
+            if _conflict:
+                continue
             try:
                 target.worksheet.merge_cells(
                     start_row=new_min_row,

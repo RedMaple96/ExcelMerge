@@ -623,6 +623,8 @@ class MainWindow(QMainWindow):
         result = {}
         for root, _dirs, files in os.walk(dir_path):
             for name in files:
+                if name.startswith("~$") or name.startswith("."):
+                    continue
                 if name.lower().endswith(".xlsx"):
                     full = os.path.join(root, name)
                     rel = os.path.relpath(full, dir_path)
@@ -763,6 +765,16 @@ class MainWindow(QMainWindow):
             self.right_wb = wb
             self.right_wb_cached = wb_cached
             combo = self.right_sheet_combo
+        # 记录加载时的磁盘指纹，保存前用于发现外部修改
+        try:
+            if not hasattr(self, "_loaded_stamps"):
+                self._loaded_stamps = {}
+            if not hasattr(self, "_loaded_stamp_paths"):
+                self._loaded_stamp_paths = {}
+            self._loaded_stamps[side] = self._file_stamp(path)
+            self._loaded_stamp_paths[side] = os.path.realpath(path)
+        except Exception:  # noqa: BLE001
+            pass
         # 换了新 workbook 对象，旧提取缓存全部失效
         self._invalidate_sheet_cache(side)
 
@@ -1393,7 +1405,8 @@ class MainWindow(QMainWindow):
             return
 
         # 若旧比较仍在运行，则让新请求并发启动；旧结果会通过 sender 校验丢弃。
-        # 这里不能跳过新请求，否则快速切换 Sheet 后界面会停留在旧结果。
+        # 新请求一开始就作废旧结果：比较失败时不能用旧映射继续写入。
+        self.diff_result = None
         self._set_compare_actions_enabled(False)
         self.update_status("比较中...")
         self.progress_bar.setRange(0, 100)
@@ -1817,6 +1830,11 @@ class MainWindow(QMainWindow):
             self.update_status("正在保存，请稍候...")
             return
 
+        if self._external_change_message(side, path):
+            msg = f"{side_label}保存取消：文件已在外部修改"
+            self.update_status(msg)
+            return
+
         # 备份（文件拷贝较快，保持同步；失败仅警告不阻断，与同步版一致）
         self._backup_if_needed(side)
         self.update_status(f"正在保存 {os.path.basename(path)} ...")
@@ -1835,6 +1853,11 @@ class MainWindow(QMainWindow):
             # 保存+校验成功：复位脏标记，后台重载内存（期间继续禁用窗口）
             self._dirty[s] = False
             self._backup_done[s] = True
+            try:
+                self._loaded_stamps[s] = self._file_stamp(p)
+                self._loaded_stamp_paths[s] = os.path.realpath(p)
+            except Exception:  # noqa: BLE001
+                pass
             self._invalidate_sheet_cache(s)
             self._reload_workbook_async(s)
             self.update_status(f"{label}已保存")
@@ -1858,6 +1881,32 @@ class MainWindow(QMainWindow):
         self._save_worker.failed.connect(_on_failed)
         self._track_worker(self._save_worker)
         self._save_worker.start()
+
+    @staticmethod
+    def _file_stamp(path: str):
+        try:
+            st = os.stat(path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _external_change_message(self, side: str, path: str) -> bool:
+        """磁盘文件与加载时指纹不同则询问，用户未确认返回 True（应中止保存）。"""
+        old = getattr(self, "_loaded_stamps", {}).get(side)
+        loaded_path = getattr(self, "_loaded_stamp_paths", {}).get(side)
+        # 仅在本次确实加载过该文件（同一真实路径）时比较；外部合并模式
+        # 的保存目标 $MERGED 不是加载来源，不能拿加载文件的指纹误报。
+        if not loaded_path or os.path.realpath(path) != loaded_path:
+            return False
+        cur = self._file_stamp(path)
+        if old is None or cur is None or old == cur:
+            return False
+        btn = QMessageBox.question(
+            self, "文件已在外部修改",
+            "文件在打开后已被其他程序修改。继续保存会覆盖外部修改。\n是否仍要覆盖保存？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        return btn != QMessageBox.Yes
 
     def _save_target_path(self, side: str) -> Optional[str]:
         """返回该侧本次保存实际写入的路径。
@@ -1932,6 +1981,12 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "保存冲突", conflict)
             return False, conflict
 
+        if self._external_change_message(side, path):
+            msg = f"{side_label}保存取消：文件已在外部修改"
+            if not quiet:
+                self.update_status(msg)
+            return False, msg
+
         # FR-05-03：保存前自动备份原文件（仅当有未保存修改且尚未备份时）
         self._backup_if_needed(side)
         try:
@@ -1945,6 +2000,11 @@ class MainWindow(QMainWindow):
         # FR-05 可靠性：保存后完整性校验
         if not self._verify_integrity(path):
             return False, f"{side_label}完整性校验失败"
+        try:
+            self._loaded_stamps[side] = self._file_stamp(path)
+            self._loaded_stamp_paths[side] = os.path.realpath(path)
+        except Exception:  # noqa: BLE001
+            pass
 
         # 外部合并工具模式：已写回 $MERGED，更新该侧路径指向真实文件，
         # 使后续重载/显示/再保存都基于真实工作区文件
@@ -2014,6 +2074,17 @@ class MainWindow(QMainWindow):
         # 确保 .xlsx 后缀
         if not path.lower().endswith(".xlsx"):
             path += ".xlsx"
+        # 不得另存到对侧仍打开的真实路径：否则会静默覆盖对侧磁盘文件
+        if self.right_wb is not None:
+            _right_target = self._save_target_path("right")
+            if _right_target:
+                try:
+                    _same_peer = os.path.samefile(path, _right_target)
+                except OSError:
+                    _same_peer = os.path.realpath(path) == os.path.realpath(_right_target)
+                if _same_peer:
+                    self.update_status("另存目标与右侧打开文件相同，已取消；请另选路径")
+                    return
         # 左侧有未保存修改时先备份原始文件
         self._backup_if_needed("left")
         try:
@@ -2053,6 +2124,12 @@ class MainWindow(QMainWindow):
             backup_path = os.path.join(
                 dir_name, f"{stem}_backup_{timestamp}{ext}"
             )
+            _seq = 1
+            while os.path.exists(backup_path):
+                backup_path = os.path.join(
+                    dir_name, f"{stem}_backup_{timestamp}_{_seq}{ext}"
+                )
+                _seq += 1
             shutil.copy2(path, backup_path)
             self._backup_done[side] = True
         except Exception as exc:  # noqa: BLE001
@@ -2093,6 +2170,12 @@ class MainWindow(QMainWindow):
             backup_path = os.path.join(
                 dir_name, f"{stem}_backup_{timestamp}{ext}"
             )
+            _seq = 1
+            while os.path.exists(backup_path):
+                backup_path = os.path.join(
+                    dir_name, f"{stem}_backup_{timestamp}_{_seq}{ext}"
+                )
+                _seq += 1
             shutil.copy2(path, backup_path)
             self._backup_done[side] = True
             self.update_status(f"已创建备份 {backup_path}")
@@ -2370,26 +2453,62 @@ class MainWindow(QMainWindow):
     # 列设置 / 合并 / 上下文菜单（Task 8 实装）
     # ------------------------------------------------------------------ #
     def open_column_settings(self) -> None:
-        """打开列设置对话框，配置 Key 列与忽略列后触发重新比较。"""
+        """打开列设置对话框，配置 Key 列与忽略列后触发重新比较。
+
+        选项按“同一字段映射”生成：先按左侧原始列序显示字段（两侧同名列合并），
+        再把右侧独有字段追加在后。用户点击的选项索引最终翻译为对齐列索引再交给
+        比较器，保证设置框、比较和之后的合并使用同一份坐标。
+        """
         if not self.left_sheet_data and not self.right_sheet_data:
             QMessageBox.warning(self, "列设置", "请先加载文件")
             return
-        # 列标签：取两侧列数较多者，保证覆盖所有列
-        left_labels = (
-            self.left_sheet_data.header_labels if self.left_sheet_data else []
-        )
-        right_labels = (
-            self.right_sheet_data.header_labels if self.right_sheet_data else []
-        )
-        if len(left_labels) >= len(right_labels):
-            labels = left_labels
-        else:
-            labels = right_labels
+        aligned = getattr(getattr(self, "diff_result", None), "aligned_cols", None) or []
+        if aligned:
+            def _label_for(_cp):
+                _col = _cp.left_col if _cp.left_col is not None else _cp.right_col
+                _side = self.left_sheet_data if _cp.left_col is not None else self.right_sheet_data
+                _txt = ""
+                try:
+                    _txt = str(_side.values[0][_col]) if _side and _col is not None else ""
+                except Exception:
+                    _txt = ""
+                return _txt or (getattr(_cp, "label", "") or f"列{(_col or 0) + 1}")
 
-        dlg = ColumnSettingsDialog(labels, self.key_cols, self.ignore_cols, self)
+            # 左侧已有字段按原始列序在前，右独有字段排后
+            _disp_to_aligned = [
+                _i for _i, _cp in enumerate(aligned) if _cp.left_col is not None
+            ]
+            _disp_to_aligned.sort(key=lambda _i: aligned[_i].left_col)
+            _disp_to_aligned += [
+                _i for _i, _cp in enumerate(aligned) if _cp.left_col is None
+            ]
+            labels = [_label_for(aligned[_i]) for _i in _disp_to_aligned]
+            _aligned_to_disp = {a: d for d, a in enumerate(_disp_to_aligned)}
+            _cur_keys = [_aligned_to_disp[a] for a in self.key_cols if a in _aligned_to_disp]
+            _cur_ign = [_aligned_to_disp[a] for a in self.ignore_cols if a in _aligned_to_disp]
+        else:
+            left_labels = (
+                self.left_sheet_data.header_labels if self.left_sheet_data else []
+            )
+            right_labels = (
+                self.right_sheet_data.header_labels if self.right_sheet_data else []
+            )
+            labels = left_labels if len(left_labels) >= len(right_labels) else right_labels
+            _disp_to_aligned = list(range(len(labels)))
+            _cur_keys = list(self.key_cols)
+            _cur_ign = list(self.ignore_cols)
+
+        dlg = ColumnSettingsDialog(labels, _cur_keys, _cur_ign, self)
         if dlg.exec() == QDialog.Accepted:
-            self.key_cols = dlg.get_key_cols()
-            self.ignore_cols = dlg.get_ignore_cols()
+            # 对话框给的是“显示顺序”的索引；翻译成比较器的 aligned_col 索引
+            self.key_cols = [
+                _disp_to_aligned[i] for i in dlg.get_key_cols()
+                if 0 <= i < len(_disp_to_aligned)
+            ]
+            self.ignore_cols = [
+                _disp_to_aligned[i] for i in dlg.get_ignore_cols()
+                if 0 <= i < len(_disp_to_aligned)
+            ]
             self.update_status(
                 f"Key 列: {self.key_cols} | 忽略列: {self.ignore_cols}"
             )
@@ -2422,11 +2541,23 @@ class MainWindow(QMainWindow):
         )
         if btn != QMessageBox.Yes:
             return
+        _title = self.left_sheet_data.worksheet.title
+        try:
+            _snapshot = ExcelMerger.clone_workbook(self.left_wb)
+        except Exception:  # noqa: BLE001
+            _snapshot = None
         try:
             ExcelMerger.merge_right_to_left(
                 self.diff_result, self.left_sheet_data, self.right_sheet_data
             )
         except Exception as exc:  # noqa: BLE001
+            if _snapshot is not None:
+                self.left_wb = _snapshot
+                self.left_wb_cached = None
+                if _title in _snapshot.sheetnames:
+                    self.left_sheet_data = ExcelLoader.extract_sheet_data(
+                        _snapshot[_title]
+                    )
             QMessageBox.critical(self, "合并失败", f"右覆盖合并失败:\n{exc}")
             return
         self._post_merge("left")
@@ -2445,11 +2576,23 @@ class MainWindow(QMainWindow):
         )
         if btn != QMessageBox.Yes:
             return
+        _title = self.right_sheet_data.worksheet.title
+        try:
+            _snapshot = ExcelMerger.clone_workbook(self.right_wb)
+        except Exception:  # noqa: BLE001
+            _snapshot = None
         try:
             ExcelMerger.merge_left_to_right(
                 self.diff_result, self.left_sheet_data, self.right_sheet_data
             )
         except Exception as exc:  # noqa: BLE001
+            if _snapshot is not None:
+                self.right_wb = _snapshot
+                self.right_wb_cached = None
+                if _title in _snapshot.sheetnames:
+                    self.right_sheet_data = ExcelLoader.extract_sheet_data(
+                        _snapshot[_title]
+                    )
             QMessageBox.critical(self, "合并失败", f"左覆盖合并失败:\n{exc}")
             return
         self._post_merge("right")
@@ -2468,6 +2611,11 @@ class MainWindow(QMainWindow):
         )
         if btn != QMessageBox.Yes:
             return
+        _title = self.left_sheet_data.worksheet.title
+        try:
+            _snapshot = ExcelMerger.clone_workbook(self.left_wb)
+        except Exception:  # noqa: BLE001
+            _snapshot = None
         try:
             ExcelMerger.append_rows(
                 self.diff_result,
@@ -2476,6 +2624,13 @@ class MainWindow(QMainWindow):
                 self.key_cols,
             )
         except Exception as exc:  # noqa: BLE001
+            if _snapshot is not None:
+                self.left_wb = _snapshot
+                self.left_wb_cached = None
+                if _title in _snapshot.sheetnames:
+                    self.left_sheet_data = ExcelLoader.extract_sheet_data(
+                        _snapshot[_title]
+                    )
             QMessageBox.critical(self, "合并失败", f"追加差异行失败:\n{exc}")
             return
         self._post_merge("left")
@@ -2740,6 +2895,33 @@ class MainWindow(QMainWindow):
                     if _text and _refs_sheet(_text, name):
                         referrers.append(_ws.title)
                         break
+            # 条件格式/图表也可能引用被删工作表
+            try:
+                for _cf in _ws.conditional_formatting:
+                    for _rule in _cf.rules:
+                        for _f in (getattr(_rule, "formula", None) or []):
+                            if _refs_sheet(_f, name):
+                                referrers.append(_ws.title + " 条件格式")
+                                break
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                _cseen = set()
+                def _chart_refs(_o):
+                    if id(_o) in _cseen:
+                        return False
+                    if isinstance(_o, str):
+                        return _refs_sheet(_o, name)
+                    if isinstance(_o, (list, tuple)):
+                        return any(_chart_refs(_x) for _x in _o)
+                    if hasattr(_o, "__dict__"):
+                        _cseen.add(id(_o))
+                        return any(_chart_refs(_v) for _v in vars(_o).values())
+                    return False
+                if any(_chart_refs(_ch) for _ch in getattr(_ws, "_charts", [])):
+                    referrers.append(_ws.title + " 图表")
+            except Exception:  # noqa: BLE001
+                pass
         for _dn in list(wb.defined_names.values()):
             if _refs_sheet(getattr(_dn, "attr_text", ""), name):
                 referrers.append("定义名称 " + str(getattr(_dn, "name", "")))
@@ -3004,6 +3186,14 @@ class MainWindow(QMainWindow):
                 else:
                     _copy_row_map[_p.right_row] = _p.left_row
 
+        # 所有插入/删除完成后的最终目标行索引（对齐序即最终目标序）
+        _final_src_row_map = {}
+        for _i, _p in enumerate(self.diff_result.aligned_rows):
+            _sr = _p.left_row if is_left else _p.right_row
+            if _sr is not None:
+                _final_src_row_map[_sr] = _i
+        _pending_new_formula_ids = set()
+
         failures = 0
         successes = 0
         last_exc: Optional[Exception] = None
@@ -3062,6 +3252,8 @@ class MainWindow(QMainWindow):
                     for _rr, _cc, _cell in ExcelLoader._iter_cells(target.worksheet):
                         if id(_cell) not in _old_formula_ids or not ExcelLoader._is_formula_cell(_cell):
                             continue
+                        if id(_cell) in _pending_new_formula_ids:
+                            continue
                         _tt = ExcelMerger._formula_text(_cell)
                         if _tt:
                             _nn = ExcelMerger._translate_formula_references(_tt, None, _shift)
@@ -3077,30 +3269,25 @@ class MainWindow(QMainWindow):
                                     _cell.value = ArrayFormula(ref=_nref, text=_nn)
                             elif _nn != _tt:
                                 _cell.value = _nn
-                    _ins_map = {}
-                    for _p in self.diff_result.aligned_rows:
-                        if _p.left_row is not None and _p.right_row is not None:
-                            if is_left:
-                                _ss, _tt2 = _p.left_row, _p.right_row
-                            else:
-                                _ss, _tt2 = _p.right_row, _p.left_row
-                            if _tt2 >= tgt_idx:
-                                _tt2 += 1
-                            _ins_map[_ss] = _tt2
-                    _ins_map[src_idx] = tgt_idx
+                    _ins_map = dict(_final_src_row_map)
                     for _sc, _tc in col_mapping:
                         _scell = source.worksheet.cell(row=src_idx + 1, column=_sc + 1)
                         if not ExcelLoader._is_formula_cell(_scell):
                             continue
                         _stext = ExcelMerger._formula_text(_scell)
                         if _stext:
+                            _tcell = target.worksheet.cell(
+                                row=tgt_idx + 1, column=_tc + 1
+                            )
+                            _pending_new_formula_ids.add(id(_tcell))
                             _nt = ExcelMerger._translate_formula_references(
                                 _stext, _copy_col_dict, _ins_map
                             )
+                            _nt = ExcelMerger._translate_sheet_formula_references(
+                                _nt, target.worksheet.title, _copy_col_dict, _ins_map
+                            )
                             if _nt != _stext:
-                                target.worksheet.cell(
-                                    row=tgt_idx + 1, column=_tc + 1
-                                ).value = _nt
+                                _tcell.value = _nt
                     # 手动插行也要同步其他表的跨表引用（如 =Details!B3）
                     _wb = target.worksheet.parent
                     if _wb is not None:
@@ -3552,12 +3739,36 @@ class MainWindow(QMainWindow):
                 row=src_idx + 1, column=src_col + 1
             )
             new_formula = None
+            _skip_unmapped = False
             if ExcelLoader._is_formula_cell(src_cell):
                 src_text = getattr(src_cell.value, "text", src_cell.value)
                 if isinstance(src_text, str) and src_text.startswith("="):
                     new_formula = ExcelMerger._translate_formula_references(
                         src_text, one_col_map, one_row_map
                     )
+                    new_formula = ExcelMerger._translate_sheet_formula_references(
+                        new_formula, target.worksheet.title,
+                        one_col_map, one_row_map,
+                    )
+                    # 缺失依赖列不能悄悄沿用原坐标（=B2 可能改读另一字段）
+                    try:
+                        import re as _re
+                        from openpyxl.formula.tokenizer import Tokenizer as _Tok
+                        from openpyxl.utils import column_index_from_string as _cidx
+                        for _tk in _Tok(src_text).items:
+                            if (_tk.type == "OPERAND" and _tk.subtype == "RANGE"):
+                                _vv = _tk.value
+                                for _seg in _vv.split(":"):
+                                    _refpart = _seg.rsplit("!", 1)[-1].strip()
+                                    _mm = _re.match(r"^\$?([A-Za-z]{1,3})", _refpart)
+                                    if _mm and (_cidx(_mm.group(1).upper()) - 1) not in one_col_map:
+                                        if "!" not in _vv or _seg.rsplit("!", 1)[0].strip(" '").casefold() == target.worksheet.title.casefold():
+                                            _skip_unmapped = True
+                    except Exception:  # noqa: BLE001
+                        pass
+            if _skip_unmapped:
+                skipped_rows += 0
+                continue
             try:
                 ExcelMerger.copy_single_cell(
                     source, src_idx, src_col, target, tgt_idx,
@@ -4042,6 +4253,39 @@ class MainWindow(QMainWindow):
                         new_attr = change(attr_text, old_name, new_name)
                         if new_attr != attr_text:
                             defined_name.attr_text = new_attr
+                for _cf in ws.conditional_formatting:
+                    for _rule in _cf.rules:
+                        if getattr(_rule, "formula", None):
+                            _rule.formula = [
+                                change(_f, old_name, new_name)
+                                for _f in _rule.formula
+                            ]
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                _cseen = set()
+
+                def _rewrite_chart(_o):
+                    if id(_o) in _cseen:
+                        return
+                    _cseen.add(id(_o))
+                    if isinstance(_o, list):
+                        for _i, _v in enumerate(_o):
+                            if isinstance(_v, str):
+                                _o[_i] = change(_v, old_name, new_name)
+                            elif hasattr(_v, "__dict__"):
+                                _rewrite_chart(_v)
+                    elif hasattr(_o, "__dict__"):
+                        for _k, _v in list(vars(_o).items()):
+                            if isinstance(_v, str):
+                                _nv = change(_v, old_name, new_name)
+                                if _nv != _v:
+                                    try: setattr(_o, _k, _nv)
+                                    except Exception: pass
+                            elif isinstance(_v, list) or hasattr(_v, "__dict__"):
+                                _rewrite_chart(_v)
+                for _ch in getattr(ws, "_charts", []):
+                    _rewrite_chart(_ch)
             except Exception:  # noqa: BLE001
                 pass
         try:

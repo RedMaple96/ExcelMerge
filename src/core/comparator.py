@@ -141,6 +141,10 @@ class ExcelComparator:
         # 1. 列对齐：基于标题行列名 LCS
         aligned_cols: List[ColPair] = ExcelComparator._align_columns(left, right)
         max_col: int = len(aligned_cols)
+        # 失效的 key 列不能退化成按位置配对
+        for _k in key_cols:
+            if _k is None or _k < 0 or _k >= max_col:
+                raise ValueError(f"无效的 Key 列索引: {_k}")
 
         # same 列信息列表：(aligned_idx, left_col, right_col)
         same_col_info: List[Tuple[int, int, int]] = [
@@ -260,7 +264,30 @@ class ExcelComparator:
                     translated = ExcelMerger._translate_formula_references(
                         rv, col_map, row_map
                     )
-                    if translated == lv:
+                    _qualified_unmapped = False
+                    try:
+                        import re as _re
+                        from openpyxl.formula.tokenizer import Tokenizer as _Tok
+                        from openpyxl.utils import column_index_from_string as _cidx
+                        if "!" in rv:
+                            for _tk in _Tok(rv).items:
+                                if (_tk.type == "OPERAND" and _tk.subtype == "RANGE"
+                                        and "!" in _tk.value):
+                                    for _seg in _tk.value.split(":"):
+                                        if "!" not in _seg:
+                                            continue
+                                        _pref, _ref = _seg.rsplit("!", 1)
+                                        _pref = _pref.strip()
+                                        if _pref.startswith("'") and _pref.endswith("'"):
+                                            _pref = _pref[1:-1].replace("''", "'")
+                                        if _pref.casefold() != left.worksheet.title.casefold():
+                                            continue
+                                        _mm = _re.match(r"^\$?([A-Za-z]{1,3})", _ref.strip())
+                                        if _mm and (_cidx(_mm.group(1).upper()) - 1) not in col_map:
+                                            _qualified_unmapped = True
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if translated == lv and not _qualified_unmapped:
                         continue
                     if ci not in pair.diff_cells:
                         pair.diff_cells.append(ci)
@@ -961,13 +988,15 @@ class ExcelComparator:
 
         left_keys = [
             ExcelComparator._build_key_aligned(
-                left_values[i], key_cols, aligned_cols, "left"
+                left_values[i], key_cols, aligned_cols, "left",
+                left_types[i] if left_types else None,
             )
             for i in range(n_left)
         ]
         right_keys = [
             ExcelComparator._build_key_aligned(
-                right_values[j], key_cols, aligned_cols, "right"
+                right_values[j], key_cols, aligned_cols, "right",
+                right_types[j] if right_types else None,
             )
             for j in range(n_right)
         ]
@@ -1037,6 +1066,7 @@ class ExcelComparator:
         key_cols: List[int],
         aligned_cols: List[ColPair],
         side: str,
+        value_types_row: Optional[List[str]] = None,
     ) -> str:
         """拼接 key：用 "\\x00" 连接各 key 列的值。
 
@@ -1049,9 +1079,10 @@ class ExcelComparator:
                 continue
             cp = aligned_cols[aligned_idx]
             col = cp.left_col if side == "left" else cp.right_col
-            parts.append(
-                values_row[col] if col is not None and col < len(values_row) else ""
-            )
+            _val = values_row[col] if col is not None and col < len(values_row) else ""
+            if value_types_row is not None and col is not None and col < len(value_types_row):
+                _val = f"{value_types_row[col]}\x1f{_val}"
+            parts.append(_val)
         return "\x00".join(parts)
 
     @staticmethod

@@ -273,6 +273,8 @@ def _post_json(path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
             data = json.loads(raw.decode("utf-8"))
         except Exception:  # noqa: BLE001
             data = {}
+        if not isinstance(data, dict):
+            data = {}
         if exc.code >= 500:
             raise NetworkError(f"激活服务错误({exc.code})") from exc
         raise ActivationError(

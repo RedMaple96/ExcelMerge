@@ -89,9 +89,65 @@ class ExcelLoader:
           原件与目标路径均不被改动，详见 `_load_workbook_with_fill_repair`。
         """
         ExcelLoader._check_xlsx_extension(path)
-        return ExcelLoader._load_workbook_with_fill_repair(
-            path, data_only=False, keep_vba=False
+        wb = ExcelLoader._load_workbook_with_fill_repair(
+            path, data_only=False, keep_vba=False, rich_text=True
         )
+        try:
+            import PIL  # noqa: F401
+        except Exception:  # noqa: BLE001 — 缺 Pillow 时 openpyxl 会静默丢弃图片
+            try:
+                ExcelLoader._restore_images_without_pillow(path, wb)
+            except Exception:  # noqa: BLE001
+                pass
+        return wb
+
+    @staticmethod
+    def _restore_images_without_pillow(path: str, wb: Workbook) -> None:
+        """无 Pillow 时用 zip/XML 直接重建只读占位 Image，避免加载即丢图。"""
+        import zipfile
+
+        from openpyxl.drawing.image import Image
+        from openpyxl.drawing.spreadsheet_drawing import SpreadsheetDrawing
+        from openpyxl.packaging.relationship import get_rels_path, get_dependents
+        from openpyxl.xml.constants import IMAGE_NS
+        from openpyxl.xml.functions import fromstring
+
+        with zipfile.ZipFile(path) as zf:
+            names = set(zf.namelist())
+            for ws in wb.worksheets:
+                for rel in list(getattr(ws, "_rels", []) or []):
+                    try:
+                        if not str(getattr(rel, "Type", "")).endswith("/drawing"):
+                            continue
+                        target = str(getattr(rel, "Target", "")).lstrip("/")
+                        if target not in names:
+                            continue
+                        try:
+                            drawing = SpreadsheetDrawing.from_tree(fromstring(zf.read(target)))
+                            deps = get_dependents(zf, get_rels_path(target))
+                        except Exception:  # noqa: BLE001
+                            continue
+                        for brel in drawing._blip_rels:
+                            try:
+                                dep = deps.get(brel.embed)
+                                if dep is None or str(dep.Type) != IMAGE_NS:
+                                    continue
+                                _tgt = str(getattr(dep, "target", getattr(dep, "Target", "")))
+                                if _tgt not in names:
+                                    continue
+                                _data = zf.read(_tgt)
+                                _img = Image.__new__(Image)
+                                _img.anchor = brel.anchor
+                                _img.format = _tgt.rsplit(".", 1)[-1].lower()
+                                _img.ref = None
+                                _img.width = 0
+                                _img.height = 0
+                                _img._data = (lambda _b=_data: _b)
+                                ws._images.append(_img)
+                            except Exception:  # noqa: BLE001
+                                continue
+                    except Exception:  # noqa: BLE001
+                        continue
 
     @staticmethod
     def _check_xlsx_extension(path: str) -> None:
@@ -118,7 +174,7 @@ class ExcelLoader:
 
     @staticmethod
     def _load_workbook_with_fill_repair(
-        path: str, data_only: bool, keep_vba: bool
+        path: str, data_only: bool, keep_vba: bool, rich_text: bool = False
     ) -> Workbook:
         """加载工作簿；样式表含不合规 fill 时，在临时修复副本上重试。
 
@@ -135,14 +191,17 @@ class ExcelLoader:
         - 抛出：首次加载（或修复副本加载）的原始异常
         """
         try:
-            return load_workbook(path, data_only=data_only, keep_vba=keep_vba)
+            return load_workbook(
+                path, data_only=data_only, keep_vba=keep_vba, rich_text=rich_text
+            )
         except Exception:  # noqa: BLE001 — 交由修复分支判定是否可救
             repaired_path = ExcelLoader._repair_workbook_in_temp(path)
             if repaired_path is None:
                 raise  # 与不合规 fill 无关的失败：保持原有报错语义
         try:
             return load_workbook(
-                repaired_path, data_only=data_only, keep_vba=keep_vba
+                repaired_path, data_only=data_only, keep_vba=keep_vba,
+                rich_text=rich_text,
             )
         finally:
             shutil.rmtree(os.path.dirname(repaired_path), ignore_errors=True)
@@ -903,3 +962,4 @@ class ExcelLoader:
         tgt_cell.border = copy(src_cell.border)
         tgt_cell.alignment = copy(src_cell.alignment)
         tgt_cell.number_format = src_cell.number_format
+        tgt_cell.protection = copy(src_cell.protection)

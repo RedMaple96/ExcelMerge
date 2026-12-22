@@ -2697,10 +2697,19 @@ class MainWindow(QMainWindow):
             _esc = _re.escape(_target)
             _q = _re.escape(_target.replace("'", "''"))
             _pat = _re.compile(
-                r"(?i)(?<![A-Za-z0-9_])(?:'" + _q + "'|" + _esc + r")!"
+                r"(?i)(?<!\w)(?:'" + _q + "'|" + _esc + r")!"
             )
-            # 允许分词器解析失败的溢出引用（如 Data!A1#）；只做精确名称边界匹配
-            return _pat.search(_clean) is not None
+            # 允许分词器解析失败的溢出引用（如 Data!A1#）；边界按 Unicode 字母数字
+            if _pat.search(_clean):
+                return True
+            # 三维引用：Data:End!A1 / End:Data!A1（起始或结束页都算依赖）
+            _left = _re.compile(
+                r"(?i)(?<!\w)(?:'" + _q + "'|" + _esc + r")\s*:[^!(),]+!"
+            )
+            _right = _re.compile(
+                r"(?i):\s*(?:'" + _q + "'|" + _esc + r")\s*!"
+            )
+            return bool(_left.search(_clean) or _right.search(_clean))
 
         referrers = []
         for _ws in wb.worksheets:
@@ -3030,13 +3039,24 @@ class MainWindow(QMainWindow):
                         source, src_idx, target, tgt_idx, 0, col_mapping
                     )
                     # 只有成功插入后才移动旧公式（失败注入时不能提前改引号）
+                    from openpyxl.worksheet.formula import ArrayFormula
                     for _rr, _cc, _cell in ExcelLoader._iter_cells(target.worksheet):
                         if id(_cell) not in _old_formula_ids or not ExcelLoader._is_formula_cell(_cell):
                             continue
                         _tt = ExcelMerger._formula_text(_cell)
                         if _tt:
                             _nn = ExcelMerger._translate_formula_references(_tt, None, _shift)
-                            if _nn != _tt:
+                            _nn = ExcelMerger._translate_sheet_formula_references(
+                                _nn, target.worksheet.title, None, _shift
+                            )
+                            _val = _cell.value
+                            if isinstance(_val, ArrayFormula):
+                                _nref = ExcelMerger._translate_formula_references(
+                                    "=" + str(_val.ref).lstrip("="), None, _shift
+                                )[1:]
+                                if _nn != _tt or _nref != _val.ref:
+                                    _cell.value = ArrayFormula(ref=_nref, text=_nn)
+                            elif _nn != _tt:
                                 _cell.value = _nn
                     _ins_map = {}
                     for _p in self.diff_result.aligned_rows:
@@ -3313,6 +3333,9 @@ class MainWindow(QMainWindow):
                         _tt = ExcelMerger._formula_text(_cell)
                         if _tt:
                             _nn = ExcelMerger._translate_formula_references(_tt, _shift_col, None)
+                            _nn = ExcelMerger._translate_sheet_formula_references(
+                                _nn, target.worksheet.title, _shift_col, None
+                            )
                             _val = _cell.value
                             if isinstance(_val, ArrayFormula):
                                 _nref = ExcelMerger._translate_formula_references(
@@ -3323,7 +3346,10 @@ class MainWindow(QMainWindow):
                             elif _nn != _tt:
                                 _cell.value = _nn
                     # 新插入列里从源复制的公式：按源行→目标行的真实映射翻译
-                    _ins_col_map = dict(_copy_col_map)
+                    _ins_col_map = {
+                        _s: _shift_col.get(_t, _t)
+                        for _s, _t in _copy_col_map.items()
+                    }
                     _ins_col_map[src_col] = tgt_col
                     _ins_row_map = dict(row_mapping)
                     for _sr, _tr in row_mapping:
@@ -3340,6 +3366,27 @@ class MainWindow(QMainWindow):
                             target.worksheet.cell(
                                 row=_tr + 1, column=tgt_col + 1
                             ).value = _nt
+                    # 手动插列同步其他工作表的跨表引用
+                    _wb = target.worksheet.parent
+                    if _wb is not None:
+                        for _ws in _wb.worksheets:
+                            if _ws is target.worksheet:
+                                continue
+                            for _rr, _cc, _oc in ExcelLoader._iter_cells(_ws):
+                                if not ExcelLoader._is_formula_cell(_oc):
+                                    continue
+                                _ot = ExcelMerger._formula_text(_oc)
+                                if not _ot or "!" not in _ot:
+                                    continue
+                                _on = ExcelMerger._translate_sheet_formula_references(
+                                    _ot, target.worksheet.title, _shift_col, None
+                                )
+                                if _on != _ot:
+                                    _val0 = _oc.value
+                                    if isinstance(_val0, ArrayFormula):
+                                        _oc.value = ArrayFormula(ref=_val0.ref, text=_on)
+                                    else:
+                                        _oc.value = _on
                 else:
                     ExcelMerger.delete_column(target, tgt_col)
             except Exception as exc:  # noqa: BLE001

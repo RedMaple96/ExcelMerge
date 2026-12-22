@@ -238,7 +238,80 @@ class ExcelComparator:
                 p.right_row: p.left_row for p in aligned_rows
                 if p.right_row is not None and p.left_row is not None
             }
+            import re as _re
+            from openpyxl.formula.tokenizer import Tokenizer as _Tok
+            from openpyxl.utils import column_index_from_string as _cidx
+
+            def _mapping_cover_is_provable(_formula):
+                """所有引用都在可靠映射内、且无动态引用函数时才允许证明等价。"""
+                try:
+                    _toks = list(_Tok(_formula).items)
+                except Exception:  # noqa: BLE001
+                    return False
+                for _t in _toks:
+                    if _t.type == "FUNC" and _t.subtype == "OPEN":
+                        _fnm = _t.value[:-1].upper().rsplit(".", 1)[-1]
+                        if _fnm in ("INDIRECT", "OFFSET", "INDEX"):
+                            return False
+                    if not (_t.type == "OPERAND" and _t.subtype == "RANGE"):
+                        continue
+                    _val = _t.value
+                    for _seg in _val.split(":"):
+                        if "!" in _seg:
+                            _pv, _rf = _seg.rsplit("!", 1)
+                            _pv = _pv.strip()
+                            if _pv.startswith("'") and _pv.endswith("'"):
+                                _pv = _pv[1:-1].replace("''", "'")
+                            if _pv.casefold() != left.worksheet.title.casefold():
+                                continue
+                        else:
+                            _rf = _seg
+                        _rf = _rf.replace("$", "").strip()
+                        _mm = _re.fullmatch(r"([A-Za-z]{1,3})([0-9]+)", _rf)
+                        if _mm:
+                            _ci = _cidx(_mm.group(1).upper()) - 1
+                            _ri = int(_mm.group(2)) - 1
+                            if _ci not in col_map or _ri not in row_map:
+                                return False
+                            continue
+                        if _re.fullmatch(r"[A-Za-z]{1,3}", _rf):
+                            if (_cidx(_rf.upper()) - 1) not in col_map:
+                                return False
+                            continue
+                        return False
+                return True
+
+            def _prove_formula_equiv(_lv, _rv):
+                if not (_mapping_cover_is_provable(_rv)):
+                    return False
+                try:
+                    _tr = ExcelMerger._translate_formula_references(_rv, col_map, row_map)
+                    _tr = ExcelMerger._translate_sheet_formula_references(
+                        _tr, left.worksheet.title, col_map, row_map
+                    )
+                except Exception:  # noqa: BLE001
+                    return False
+                return _tr == _lv
+
+            def _cache_conflict_for_pair(_pair, _cp):
+                if left.cached_values is None or right.cached_values is None:
+                    return False
+                if _pair.left_row is None or _pair.right_row is None:
+                    return False
+                if _pair.left_row >= len(left.cached_values) or _pair.right_row >= len(right.cached_values):
+                    return False
+                if cp.left_col >= len(left.cached_values[_pair.left_row]) or cp.right_col >= len(right.cached_values[_pair.right_row]):
+                    return False
+                _lk = left.cached_known[pair.left_row] if left.cached_known else None
+                _rk = right.cached_known[pair.right_row] if right.cached_known else None
+                if _lk is not None and (cp.left_col >= len(_lk) or not _lk[cp.left_col]):
+                    return False
+                if _rk is not None and (cp.right_col >= len(_rk) or not _rk[cp.right_col]):
+                    return False
+                return left.cached_values[_pair.left_row][cp.left_col] != right.cached_values[_pair.right_row][cp.right_col]
+
             expanded_rows = False
+            cleared_any = False
             for ai, pair in enumerate(aligned_rows):
                 if pair.status not in ("same", "different"):
                     continue
@@ -257,7 +330,21 @@ class ExcelComparator:
                         continue
                     lv = lvals[cp.left_col]
                     rv = rvals[cp.right_col]
-                    if lv != rv or lv == "":
+                    if lv != rv:
+                        # 地址随重排变化导致文本不同，但引用字段可能等价：
+                        # 只有能证明映射后才消去差异。
+                        if ci not in pair.diff_cells:
+                            continue
+                        if ltypes[cp.left_col] != "f" or rtypes[cp.right_col] != "f":
+                            continue
+                        if not _prove_formula_equiv(lv, rv):
+                            continue
+                        if _cache_conflict_for_pair(pair, cp):
+                            continue
+                        pair.diff_cells.remove(ci)
+                        cleared_any = True
+                        continue
+                    if lv == "":
                         continue
                     if ltypes[cp.left_col] != "f" or rtypes[cp.right_col] != "f":
                         continue
@@ -296,15 +383,23 @@ class ExcelComparator:
                         stats["same"] -= 1
                         stats["different"] += 1
                         expanded_rows = True
-            if expanded_rows:
+            if cleared_any:
+                for _p in aligned_rows:
+                    if _p.status == "different" and not _p.diff_cells:
+                        _p.status = "same"
+            if expanded_rows or cleared_any:
+                stats["same"] = sum(1 for _p in aligned_rows if _p.status == "same")
+                stats["different"] = sum(1 for _p in aligned_rows if _p.status == "different")
+                stats["left_only"] = sum(1 for _p in aligned_rows if _p.status == "left_only")
+                stats["right_only"] = sum(1 for _p in aligned_rows if _p.status == "right_only")
                 diff_row_indices[:] = [
                     i for i, p in enumerate(aligned_rows) if p.status != "same"
                 ]
-            diff_cell_set.clear()
-            for i, p in enumerate(aligned_rows):
-                if p.status == "different":
-                    for c in p.diff_cells:
-                        diff_cell_set.add((i, c))
+                diff_cell_set.clear()
+                for i, p in enumerate(aligned_rows):
+                    if p.status == "different":
+                        for c in p.diff_cells:
+                            diff_cell_set.add((i, c))
 
         return DiffResult(
             aligned_rows=aligned_rows,

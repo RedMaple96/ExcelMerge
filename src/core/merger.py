@@ -1881,6 +1881,75 @@ class ExcelMerger:
         return target_map
 
     @staticmethod
+    def _plain_block_guard_allowed(target, source) -> bool:
+        """保守判断普通单表是否可用区块批量插入/追加。
+
+        仅当没有合并/DV/CF/表/图表/批注/超链接/隐藏与自定样式/公式、
+        无预留行及其他表时启用；其余一律走原逐行插入路径。
+        """
+        _n = len(target.values)
+        if _n <= 0:
+            return False
+        _ws = target.worksheet
+        _src_ws = source.worksheet
+        if _ws.max_row != _n:
+            return False
+        if getattr(target, "merged_ranges", None) or getattr(source, "merged_ranges", None):
+            return False
+        for _w in (_ws, _src_ws):
+            if getattr(_w, "tables", {}):
+                return False
+            if getattr(getattr(_w, "data_validations", None), "dataValidation", []):
+                return False
+            if list(_w.conditional_formatting):
+                return False
+            if getattr(_w, "_charts", []) or getattr(_w, "_images", []):
+                return False
+            if getattr(_w, "auto_filter", None) is not None and _w.auto_filter.ref:
+                return False
+            if len(_w.row_dimensions) or len(_w.column_dimensions):
+                return False
+            if getattr(_w, "_hyperlinks", []) or getattr(_w, "_comments", []):
+                return False
+            if getattr(_w, "defined_names", None):
+                return False
+            if _w.protection.sheet:
+                return False
+            if any(getattr(_c, "has_style", False)
+                   for _row in _w.iter_rows()
+                   for _c in _row):
+                return False
+            if any(ExcelLoader._is_formula_cell(_c)
+                   for _row in _w.iter_rows()
+                   for _c in _row):
+                return False
+        _wb = _ws.parent
+        if _wb is not None:
+            if len(_wb.worksheets) > 1:
+                return False
+            if getattr(_wb, "defined_names", None):
+                return False
+        return True
+
+    @staticmethod
+    def _tail_append_block_allowed(target, source, inserts) -> bool:
+        if not inserts:
+            return False
+        _n = len(target.values)
+        if _n <= 0 or any(_i != _n for _i, _ in inserts):
+            return False
+        return ExcelMerger._plain_block_guard_allowed(target, source)
+
+    @staticmethod
+    def _plain_block_insert_allowed(target, source, inserts) -> bool:
+        if not inserts:
+            return False
+        _n = len(target.values)
+        if _n <= 0 or any(_i < 0 or _i > _n for _i, _ in inserts):
+            return False
+        return ExcelMerger._plain_block_guard_allowed(target, source)
+
+    @staticmethod
     def merge_right_to_left(
         diff_result: DiffResult, left: SheetData, right: SheetData
     ) -> None:
@@ -1949,14 +2018,37 @@ class ExcelMerger:
             p.right_row: i for i, p in enumerate(diff_result.aligned_rows)
             if p.right_row is not None
         }
-        for insert_idx, src_row in sorted(
-            inserts, key=lambda x: (x[0], x[1]), reverse=True
-        ):
-            ExcelMerger.insert_row_to_other(
-                right, src_row, left, insert_idx, 0, col_mapping,
-                allow_spanning=True, source_row_map=_merge_row_map,
-                defer_merges=True,
-            )
+        if ExcelMerger._tail_append_block_allowed(left, right, inserts):
+            _tail_sources = sorted(inserts, key=lambda x: _merge_row_map[x[1]])
+            _tail_start = len(left.values)
+            for _off, (_idx, src_row) in enumerate(_tail_sources):
+                ExcelMerger._append_row(
+                    right, src_row, left, 0, col_mapping,
+                    target_row_idx=_tail_start + _off,
+                    defer_merges=True,
+                )
+        elif ExcelMerger._plain_block_insert_allowed(left, right, inserts):
+            # 同一原插入点的连续新增一次 insert_rows(amount=N)，再顺序填格
+            _groups = {}
+            for _idx, _src in inserts:
+                _groups.setdefault(_idx, []).append(_src)
+            for _pos in sorted(_groups, reverse=True):
+                _block = sorted(_groups[_pos], key=lambda x: _merge_row_map[x])
+                left.worksheet.insert_rows(_pos + 1, amount=len(_block))
+                for _off, _src in enumerate(_block):
+                    ExcelMerger._append_row(
+                        right, _src, left, 0, col_mapping,
+                        target_row_idx=_pos + _off, defer_merges=True,
+                    )
+        else:
+            for insert_idx, src_row in sorted(
+                inserts, key=lambda x: (x[0], x[1]), reverse=True
+            ):
+                ExcelMerger.insert_row_to_other(
+                    right, src_row, left, insert_idx, 0, col_mapping,
+                    allow_spanning=True, source_row_map=_merge_row_map,
+                    defer_merges=True,
+                )
         ExcelMerger._restore_source_merges(
             right, left, _merge_row_map, dict(col_mapping)
         )
@@ -2047,12 +2139,34 @@ class ExcelMerger:
         for item, i in pos.items():
             if isinstance(item, tuple):
                 src_row_map[item[1]] = i
-        for insert_idx, src_row in ordered_inserts:
-            ExcelMerger.insert_row_to_other(
-                left, src_row, right, insert_idx, 0, col_mapping,
-                allow_spanning=True, source_row_map=src_row_map,
-                defer_merges=True,
-            )
+        if ExcelMerger._tail_append_block_allowed(right, left, inserts):
+            _tail_start = len(right.values)
+            _tail_sources = sorted(inserts, key=lambda x: src_row_map[x[1]])
+            for _off, (_idx, src_row) in enumerate(_tail_sources):
+                ExcelMerger._append_row(
+                    left, src_row, right, 0, col_mapping,
+                    target_row_idx=_tail_start + _off,
+                    defer_merges=True,
+                )
+        elif ExcelMerger._plain_block_insert_allowed(right, left, inserts):
+            _groups = {}
+            for _idx, _src in inserts:
+                _groups.setdefault(_idx, []).append(_src)
+            for _pos in sorted(_groups, reverse=True):
+                _block = sorted(_groups[_pos], key=lambda x: src_row_map[x])
+                right.worksheet.insert_rows(_pos + 1, amount=len(_block))
+                for _off, _src in enumerate(_block):
+                    ExcelMerger._append_row(
+                        left, _src, right, 0, col_mapping,
+                        target_row_idx=_pos + _off, defer_merges=True,
+                    )
+        else:
+            for insert_idx, src_row in ordered_inserts:
+                ExcelMerger.insert_row_to_other(
+                    left, src_row, right, insert_idx, 0, col_mapping,
+                    allow_spanning=True, source_row_map=src_row_map,
+                    defer_merges=True,
+                )
         ExcelMerger._restore_source_merges(
             left, right, src_row_map, dict(col_mapping)
         )

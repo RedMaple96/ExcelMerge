@@ -439,7 +439,9 @@ class ExcelComparator:
         n_rows = min(len(left.values), len(right.values))
         if n_rows == 0:
             return 0
-        n_cols = min(left.max_col, right.max_col)
+        # 用两侧完整宽度比较，不能只取较窄的一侧（否则右表靠后的
+        # Price/Qty 不参与命中，数字行可能压过真正的表头）。
+        n_cols = max(left.max_col, right.max_col)
         best_row = 0
         best_key = None
 

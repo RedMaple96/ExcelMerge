@@ -3333,6 +3333,7 @@ class MainWindow(QMainWindow):
         ] + [(t[3], 1, -1, "delete", t) for t in delete_tasks]
         ops.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
         _live_col_map = dict(_copy_col_map)
+        _pending_new_formula_texts = {}
         for _pos, _tie, _src, kind, task in ops:
             source, src_col, target, tgt_col, _side, _mode = task
             try:
@@ -3352,6 +3353,8 @@ class MainWindow(QMainWindow):
                     from openpyxl.worksheet.formula import ArrayFormula
                     for _rr, _cc, _cell in ExcelLoader._iter_cells(target.worksheet):
                         if id(_cell) not in _old_formula_ids or not ExcelLoader._is_formula_cell(_cell):
+                            continue
+                        if id(_cell) in _pending_new_formula_texts:
                             continue
                         _tt = ExcelMerger._formula_text(_cell)
                         if _tt:
@@ -3374,8 +3377,6 @@ class MainWindow(QMainWindow):
                         for _s, _t in _live_col_map.items()
                     }
                     _live_col_map[src_col] = tgt_col
-                    _ins_col_map = _live_col_map
-                    _ins_row_map = dict(row_mapping)
                     for _sr, _tr in row_mapping:
                         _scell = source.worksheet.cell(row=_sr + 1, column=src_col + 1)
                         if not ExcelLoader._is_formula_cell(_scell):
@@ -3383,16 +3384,10 @@ class MainWindow(QMainWindow):
                         _stext = ExcelMerger._formula_text(_scell)
                         if not _stext:
                             continue
-                        _nt = ExcelMerger._translate_formula_references(
-                            _stext, _ins_col_map, _ins_row_map
+                        _tcell = target.worksheet.cell(
+                            row=_tr + 1, column=tgt_col + 1
                         )
-                        _nt = ExcelMerger._translate_sheet_formula_references(
-                            _nt, target.worksheet.title, _ins_col_map, _ins_row_map
-                        )
-                        if _nt != _stext:
-                            target.worksheet.cell(
-                                row=_tr + 1, column=tgt_col + 1
-                            ).value = _nt
+                        _pending_new_formula_texts[id(_tcell)] = _stext
                     # 手动插列同步其他工作表的跨表引用
                     _wb = target.worksheet.parent
                     if _wb is not None:
@@ -3419,11 +3414,36 @@ class MainWindow(QMainWindow):
                         )
                 else:
                     ExcelMerger.delete_column(target, tgt_col)
+                    _live_col_map = {
+                        _ss: (_tt if _tt < tgt_col else _tt - 1)
+                        for _ss, _tt in _live_col_map.items()
+                        if _tt != tgt_col
+                    }
             except Exception as exc:  # noqa: BLE001
                 failures += 1
                 last_exc = exc
             else:
                 successes += 1
+
+        # 全部列结构增删完成后，用最终列映射一次性翻译插入列带来的源公式
+        if not failures and _pending_new_formula_texts:
+            _final_row_map = dict(row_mapping)
+            for _rr, _cc, _cell in ExcelLoader._iter_cells(target.worksheet):
+                if id(_cell) not in _pending_new_formula_texts:
+                    continue
+                _stext = _pending_new_formula_texts[id(_cell)]
+                _nt = ExcelMerger._translate_formula_references(
+                    _stext, _live_col_map, _final_row_map
+                )
+                _nt = ExcelMerger._translate_sheet_formula_references(
+                    _nt, target.worksheet.title, _live_col_map, _final_row_map
+                )
+                if _nt != _stext:
+                    _valx = _cell.value
+                    if type(_valx).__name__ == "ArrayFormula":
+                        _cell.value = type(_valx)(ref=_valx.ref, text=_nt)
+                    else:
+                        _cell.value = _nt
 
         if failures:
             self._post_merge(side)  # 如实显示已生效的部分修改

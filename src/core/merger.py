@@ -808,17 +808,16 @@ class ExcelMerger:
             return _args
 
         _changed = False
+        _func_stack = []
+        _nested_countif = _src.upper().count("COUNTIF(") > 1
 
         for token in tokenizer.items:
             value = token.value
-            _func = ""
-            if out:
-                _k = len(out) - 1
-                while _k >= 0 and not out[_k].strip():
-                    _k -= 1
-                _pt = out[_k].strip() if _k >= 0 else ""
-                if _pt.endswith("("):
-                    _func = _pt[:-1].strip().upper()
+            if token.type == "FUNC" and token.subtype == "OPEN":
+                _nm = value.strip()
+                if _nm.endswith("("):
+                    _func_stack.append(_nm[:-1].strip().upper())
+            _func = _func_stack[-1] if _func_stack else ""
             if token.type == "OPERAND" and token.subtype == "RANGE" and "!" in value:
                 _segs = value.split(":")
                 if len(_segs) == 2 and "!" in _segs[0] and "!" in _segs[1]:
@@ -830,7 +829,7 @@ class ExcelMerger:
                             "=" + _r1 + ":" + _r2, col_map, row_map,
                             deleted_rows=deleted_rows, deleted_cols=deleted_cols,
                         )[1:]
-                        if collapse_vertical or _func in ("ROWS", "INDEX", "COUNTIFS"):
+                        if (collapse_vertical or _func in ("ROWS", "INDEX", "COUNTIFS", "SUMIFS", "AVERAGEIFS", "MINIFS", "MAXIFS") or (_func == "COUNTIF" and _nested_countif)):
                             _mapped = _collapse_vertical(_mapped)
                         value = ",".join(_p1 + "!" + _x for _x in _mapped.split(","))
                 else:
@@ -840,7 +839,7 @@ class ExcelMerger:
                             "=" + ref, col_map, row_map,
                             deleted_rows=deleted_rows, deleted_cols=deleted_cols,
                         )[1:]
-                        if collapse_vertical or _func in ("ROWS", "INDEX", "COUNTIFS"):
+                        if (collapse_vertical or _func in ("ROWS", "INDEX", "COUNTIFS", "SUMIFS", "AVERAGEIFS", "MINIFS", "MAXIFS") or (_func == "COUNTIF" and _nested_countif)):
                             _mapped = _collapse_vertical(_mapped)
                         # 范围被拆成多项时每一项都要带表名，否则第二项变成
                         # 本表引用（如 Details!B2,B4 会错读汇总页的 B4）
@@ -848,6 +847,8 @@ class ExcelMerger:
             if value != token.value:
                 _changed = True
             out.append(value)
+            if token.type == "FUNC" and token.subtype == "CLOSE" and _func_stack:
+                _func_stack.pop()
         result = "=" + "".join(out)
 
         if not _changed:
@@ -1453,11 +1454,38 @@ class ExcelMerger:
                 continue
             cid = id(cell)
             if cid in orig_formulas and orig_formulas[cid] == text:
-                new = ExcelMerger._translate_formula_references(text, tgt_col_map, tgt_row_map)
+                _cc, _rr = tgt_col_map, tgt_row_map
             else:
-                new = ExcelMerger._translate_formula_references(text, src_col_map, src_row_map)
+                _cc, _rr = src_col_map, src_row_map
+            new = ExcelMerger._translate_formula_references(text, _cc, _rr)
+            new = ExcelMerger._translate_sheet_formula_references(
+                new, left.worksheet.title, _cc, _rr
+            )
             if new != text:
                 cell.value = new
+
+        wb = left.worksheet.parent
+        if wb is not None:
+            for ws in wb.worksheets:
+                if ws is left.worksheet:
+                    continue
+                for _r, _c, cell in ExcelLoader._iter_cells(ws):
+                    if not ExcelLoader._is_formula_cell(cell):
+                        continue
+                    text = ExcelMerger._formula_text(cell)
+                    if text is None or "!" not in text:
+                        continue
+                    new = ExcelMerger._translate_sheet_formula_references(
+                        text, left.worksheet.title, tgt_col_map, tgt_row_map
+                    )
+                    if new != text:
+                        cell.value = new
+            ExcelMerger._translate_workbook_dependencies(
+                wb, left.worksheet.title, tgt_col_map, tgt_row_map
+            )
+        ExcelMerger._restore_source_merges(
+            right, left, src_row_map, dict(col_mapping)
+        )
 
     @staticmethod
     def copy_row_to_other(

@@ -640,6 +640,10 @@ class MainWindow(QMainWindow):
         """
         self._merge_target = os.path.realpath(merged)
         self._merge_target_side = "left"
+        try:
+            self._merge_target_stamp = self._file_stamp(self._merge_target)
+        except Exception:  # noqa: BLE001
+            self._merge_target_stamp = None
         self._merge_input_paths = {
             os.path.realpath(left), os.path.realpath(right)
         }
@@ -1892,11 +1896,28 @@ class MainWindow(QMainWindow):
 
     def _external_change_message(self, side: str, path: str) -> bool:
         """磁盘文件与加载时指纹不同则询问，用户未确认返回 True（应中止保存）。"""
+        _real = os.path.realpath(path)
+        _merge_tgt = getattr(self, "_merge_target", None)
         old = getattr(self, "_loaded_stamps", {}).get(side)
         loaded_path = getattr(self, "_loaded_stamp_paths", {}).get(side)
+        if _merge_tgt is not None and _real == _merge_tgt:
+            # $MERGED 是首次写回目标：加载时也要记录它的初始指纹
+            if loaded_path == _real:
+                _old = old
+            else:
+                _old = getattr(self, "_merge_target_stamp", None)
+            cur = self._file_stamp(path)
+            if _old is None or cur is None or _old == cur:
+                return False
+            btn = QMessageBox.question(
+                self, "文件已在外部修改",
+                "写入目标文件在打开后已被其他程序修改。继续保存会覆盖外部修改。\n是否仍要覆盖保存？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            return btn != QMessageBox.Yes
         # 仅在本次确实加载过该文件（同一真实路径）时比较；外部合并模式
         # 的保存目标 $MERGED 不是加载来源，不能拿加载文件的指纹误报。
-        if not loaded_path or os.path.realpath(path) != loaded_path:
+        if not loaded_path or _real != loaded_path:
             return False
         cur = self._file_stamp(path)
         if old is None or cur is None or old == cur:
@@ -2219,6 +2240,15 @@ class MainWindow(QMainWindow):
             self._backup_done["right"],
             self._backup_done["left"],
         )
+        # 外部修改指纹也随文件身份交换
+        if hasattr(self, "_loaded_stamps"):
+            self._loaded_stamps["left"], self._loaded_stamps["right"] = (
+                self._loaded_stamps.get("right"), self._loaded_stamps.get("left")
+            )
+        if hasattr(self, "_loaded_stamp_paths"):
+            self._loaded_stamp_paths["left"], self._loaded_stamp_paths["right"] = (
+                self._loaded_stamp_paths.get("right"), self._loaded_stamp_paths.get("left")
+            )
         # 外部合并写回目标绑定的是“目标工作簿”而非固定左侧：交换后跟随翻面
         if self._merge_target is not None and self._merge_target_side is not None:
             self._merge_target_side = (
@@ -2544,8 +2574,9 @@ class MainWindow(QMainWindow):
         _title = self.left_sheet_data.worksheet.title
         try:
             _snapshot = ExcelMerger.clone_workbook(self.left_wb)
-        except Exception:  # noqa: BLE001
-            _snapshot = None
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "合并失败", f"无法创建回滚快照，已取消合并：\n{exc}")
+            return
         try:
             ExcelMerger.merge_right_to_left(
                 self.diff_result, self.left_sheet_data, self.right_sheet_data
@@ -2579,8 +2610,9 @@ class MainWindow(QMainWindow):
         _title = self.right_sheet_data.worksheet.title
         try:
             _snapshot = ExcelMerger.clone_workbook(self.right_wb)
-        except Exception:  # noqa: BLE001
-            _snapshot = None
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "合并失败", f"无法创建回滚快照，已取消合并：\n{exc}")
+            return
         try:
             ExcelMerger.merge_left_to_right(
                 self.diff_result, self.left_sheet_data, self.right_sheet_data
@@ -2614,8 +2646,9 @@ class MainWindow(QMainWindow):
         _title = self.left_sheet_data.worksheet.title
         try:
             _snapshot = ExcelMerger.clone_workbook(self.left_wb)
-        except Exception:  # noqa: BLE001
-            _snapshot = None
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "合并失败", f"无法创建回滚快照，已取消合并：\n{exc}")
+            return
         try:
             ExcelMerger.append_rows(
                 self.diff_result,
@@ -3720,6 +3753,8 @@ class MainWindow(QMainWindow):
             }
         failures = 0
         success = 0
+        _missing_skipped = 0
+        _missing_refs: list = []
         last_exc: Optional[Exception] = None
         for (row, col) in cells:
             resolved = row_resolved.get(row)
@@ -3750,24 +3785,49 @@ class MainWindow(QMainWindow):
                         new_formula, target.worksheet.title,
                         one_col_map, one_row_map,
                     )
-                    # 缺失依赖列不能悄悄沿用原坐标（=B2 可能改读另一字段）
+                    # 缺失依赖列/行不能悄悄沿用原坐标（=B2 可能改读另一字段、
+                    # =B3 可能变成自引用）；定义名称不是列引用，需单独识别。
                     try:
                         import re as _re
                         from openpyxl.formula.tokenizer import Tokenizer as _Tok
                         from openpyxl.utils import column_index_from_string as _cidx
+                        _defined_names = set()
+                        _twb = target.worksheet.parent
+                        if _twb is not None:
+                            for _dn in _twb.defined_names.values():
+                                _defined_names.add(str(getattr(_dn, "name", "")).casefold())
+                            for _ws in _twb.worksheets:
+                                for _dn in getattr(_ws, "defined_names", {}).values():
+                                    _defined_names.add(str(getattr(_dn, "name", "")).casefold())
                         for _tk in _Tok(src_text).items:
-                            if (_tk.type == "OPERAND" and _tk.subtype == "RANGE"):
-                                _vv = _tk.value
-                                for _seg in _vv.split(":"):
-                                    _refpart = _seg.rsplit("!", 1)[-1].strip()
-                                    _mm = _re.match(r"^\$?([A-Za-z]{1,3})", _refpart)
-                                    if _mm and (_cidx(_mm.group(1).upper()) - 1) not in one_col_map:
-                                        if "!" not in _vv or _seg.rsplit("!", 1)[0].strip(" '").casefold() == target.worksheet.title.casefold():
-                                            _skip_unmapped = True
+                            if not (_tk.type == "OPERAND" and _tk.subtype == "RANGE"):
+                                continue
+                            _vv = _tk.value
+                            for _seg in _vv.split(":"):
+                                if "!" in _seg:
+                                    _pv, _refpart = _seg.rsplit("!", 1)
+                                    if _pv.strip(" '").casefold() != target.worksheet.title.casefold():
+                                        continue
+                                else:
+                                    _refpart = _seg
+                                _refpart = _refpart.strip().replace("$", "")
+                                if not _refpart or _refpart.casefold() in _defined_names:
+                                    continue
+                                _mm = _re.fullmatch(r"([A-Za-z]{1,3})([0-9]+)", _refpart)
+                                if _mm:
+                                    _ci = _cidx(_mm.group(1).upper()) - 1
+                                    _ri = int(_mm.group(2)) - 1
+                                    if _ci not in one_col_map or _ri not in one_row_map:
+                                        _skip_unmapped = True
+                                        _missing_refs.append(_refpart)
+                                elif _re.fullmatch(r"[A-Za-z]{1,3}", _refpart):
+                                    if (_cidx(_refpart.upper()) - 1) not in one_col_map:
+                                        _skip_unmapped = True
+                                        _missing_refs.append(_refpart)
                     except Exception:  # noqa: BLE001
                         pass
             if _skip_unmapped:
-                skipped_rows += 0
+                _missing_skipped += 1
                 continue
             try:
                 ExcelMerger.copy_single_cell(
@@ -3782,6 +3842,14 @@ class MainWindow(QMainWindow):
             except Exception as exc:  # noqa: BLE001
                 failures += 1
                 last_exc = exc
+
+        if success == 0 and failures == 0:
+            if _missing_skipped:
+                _names = "、".join(dict.fromkeys(_missing_refs))
+                self.update_status(
+                    f"未复制：公式依赖在目标表中缺失（{_names}），未写入任何单元格"
+                )
+            return
 
         if failures:
             self._post_merge(side)  # 部分单元格已生效：刷新显示并标脏
@@ -3799,6 +3867,8 @@ class MainWindow(QMainWindow):
         msg = f"已复制 {success} 个单元格到对侧"
         if skipped_rows:
             msg += f"（跳过 {skipped_rows} 行无对应行）"
+        if _missing_skipped:
+            msg += f"（{_missing_skipped} 个因依赖缺失未复制）"
         self.update_status(msg)
 
     def _ctx_copy_cell(self) -> None:

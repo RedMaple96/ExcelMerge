@@ -9,6 +9,7 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **全面复验 42e13b0（21 项延伸）**：动态 INDEX 歧义改显式 CHOOSE 原字段集合、独立引用继续迁移；本表/跨表 VLOOKUP/HLOOKUP 同步索引并支持 HLOOKUP 行号；补 DELETE 整列给 #REF!、删除列时 DV 范围收缩；跨页图表引用、Excel 表 autoFilter、连续列宽同步；整表替换保留原表名并只改结构化引用非文本；单格复制识别定义名称、拒绝缺行/缺列依赖且成功 0 时不满脏；交换文件同步外部指纹、$MERGED 首次写回检测外部变更；快照失败则取消合并；仓库 535 项 OK（含新增 21 项），run_audit --full --profile --extended 全过。
 - **全面审查 cce7347（68 项验收）**：统一字段/对齐坐标——列设置按左字段序+右独有字段生成 6 列映射，忽略列/Key 用对齐列索引；比较识别限定引用语义差异并按类型匹配键、拒绝越界 key。追加/手动插入按最终布局映射（合并行不占位、空表首行、多行一次映射、缺依赖单格拒写、动态 INDEX 歧义保留原文）；公式补齐整列/预留范围/2D 矩形、VLOOKUP 参数与多函数参数展开。插入时迁移 DV/CF/图表/表/筛选/隐藏/超链接；整表复制保留 ArrayFormula、局部名称、图表、保护；重命名同步图表，删表依赖检查覆盖图表/CF；写回加事务回滚、外部修改确认、对侧另存/同秒备份保护；rich text、无 Pillow 图片、损坏授权回包、CLI 噪声文件过滤；无 Pillow 图保留等。审计 68/68，仓库 514 项 OK（3 skipped）。
 - **第十一轮复验（6e3573a）**：COUNTIF 嵌套范围仅按真正的 COUNTIF 内外层判断（外层 SUM/MAX/ABS/IFERROR 不再影响统计范围，wrapper_grid 24/24 一致）；INDEX 参数调整改为平衡括号扫描并跳过字符串、支持 `1+1` 表达式、二维矩形范围和动态行号；追加按锚点布局映射 ArrayFormula 输出区域；矩形范围可连续扩展；合并区冲突检查加入填充色保护。仓库 444 项 OK（3 skipped）。
 - **第十轮复验（cd30ccd）**：追加时只为新增行/列恢复源合并区并排除与既有区域相交（保留已匹配行布局、填充色）；COUNTIF 嵌套仅由真实函数栈判定，等价后缀统计一致（countif_grid 24/24 一致）；追加保留 ArrayFormula 对象及范围；横向 COLUMNS/INDEX、SUMIF、`_xlfn.MAXIFS` 的成组范围连续扩展，并调整横向 INDEX 的列索引。仓库 429 项 OK（3 skipped）。

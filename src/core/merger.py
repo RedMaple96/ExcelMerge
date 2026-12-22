@@ -31,7 +31,8 @@ class ExcelMerger:
 
     @staticmethod
     def copy_sheet_to_workbook(
-        source: SheetData, target_wb: Workbook, sheet_name: Optional[str] = None
+        source: SheetData, target_wb: Workbook, sheet_name: Optional[str] = None,
+        ignore_table_sheet: Optional[str] = None,
     ) -> Worksheet:
         """跨工作簿整表复制一个工作表。"""
         title = sheet_name or source.worksheet.title
@@ -103,9 +104,11 @@ class ExcelMerger:
 
             _existing_tables = {
                 _tt.displayName for _ss in target_wb.worksheets
+                if _ss.title != ignore_table_sheet
                 for _tt in getattr(_ss, "tables", {}).values()
             } | {
                 _tt.name for _ss in target_wb.worksheets
+                if _ss.title != ignore_table_sheet
                 for _tt in getattr(_ss, "tables", {}).values()
             }
             _new_name = table.displayName
@@ -125,11 +128,17 @@ class ExcelMerger:
             try:
                 target_ws.add_table(new_table)
                 if _new_name != table.displayName:
+                    import re as _re
+                    _old_tok = f"{table.displayName}["
+                    _new_tok = f"{_new_name}["
                     for _iter in ExcelLoader._iter_cells(target_ws):
                         _c = _iter[2]
                         if getattr(_c, "data_type", None) == "f" and isinstance(_c.value, str):
-                            _c.value = _c.value.replace(
-                                f"{table.displayName}[", f"{_new_name}["
+                            # 只改结构化引用标记，不改双引号内的文本常量
+                            _segs = _re.split(r'("(?:[^"]|"")*")', _c.value)
+                            _c.value = "".join(
+                                _seg if _i % 2 else _seg.replace(_old_tok, _new_tok)
+                                for _i, _seg in enumerate(_segs)
                             )
             except ValueError:
                 pass
@@ -194,9 +203,19 @@ class ExcelMerger:
         # 先复制到唯一临时名，成功后再移除旧表：复制抛错时旧表必须原样保留。
         from uuid import uuid4
         _tmp = f"__excelmerge_tmp_{uuid4().hex[:10]}"
+        # 旧表马上会被替换，但它仍会让 openpyxl 判新表同名而失败；
+        # 先临时摘掉旧表定义，失败则原样恢复。
+        _old_ws = target_wb[title]
+        _old_tables = dict(getattr(_old_ws, "tables", {}))
+        if _old_tables:
+            _old_ws.tables.clear()
         try:
-            new_ws = ExcelMerger.copy_sheet_to_workbook(source, target_wb, _tmp)
+            new_ws = ExcelMerger.copy_sheet_to_workbook(
+                source, target_wb, _tmp, ignore_table_sheet=title
+            )
         except Exception:
+            for _k, _v in _old_tables.items():
+                _old_ws.tables[_k] = _v
             if _tmp in target_wb.sheetnames:
                 target_wb.remove(target_wb[_tmp])
             raise
@@ -474,6 +493,7 @@ class ExcelMerger:
 
         from openpyxl.formula.tokenizer import Tokenizer
         from openpyxl.utils import column_index_from_string, get_column_letter
+        from openpyxl.utils.cell import coordinate_to_tuple
 
         ref_re = re.compile(
             r"^(\$?)([A-Za-z]{1,3})(\$?)([0-9]+)$"
@@ -521,6 +541,8 @@ class ExcelMerger:
                     _wc1, _wc2 = _wc2, _wc1
                 _mapped_cols = []
                 for _cc in range(_a, _b + 1):
+                    if deleted_cols and _cc in deleted_cols:
+                        continue
                     _mc = col_map.get(_cc) if col_map else _cc
                     if _mc is None:
                         _mc = _cc
@@ -753,6 +775,7 @@ class ExcelMerger:
             return _mapped
 
         _ufunc_stack = []
+        _local_lookup_expansions = []
         _ucollapse = {
             "COLUMNS", "COUNTIFS", "SUMIFS", "AVERAGEIF", "AVERAGEIFS",
             "ROWS", "INDEX", "MATCH", "VLOOKUP", "HLOOKUP", "IFERROR",
@@ -773,9 +796,24 @@ class ExcelMerger:
                 and "!" not in value
             ):
                 if ":" in value:
-                    _umapped = _map_range(value)
+                    _pre_map = _map_range(value)
+                    _umapped = _pre_map
                     if "," in _umapped and _ufn in _ucollapse:
                         _umapped = _collapse_unqualified_rect(_umapped)
+                    if (_ufn in ("VLOOKUP", "HLOOKUP") and "," in _pre_map
+                            and ":" in _umapped and "," not in _umapped):
+                        try:
+                            _op = value.split(":")
+                            _aa = ref_re.match(_op[0]); _bb = ref_re.match(_op[1])
+                            if _aa and _bb:
+                                _oc1 = column_index_from_string(_aa.group(2).upper()) - 1
+                                _oc2 = column_index_from_string(_bb.group(2).upper()) - 1
+                                _local_lookup_expansions.append(
+                                    (_ufn, _umapped, _pre_map,
+                                     abs(_oc2 - _oc1) + 1)
+                                )
+                        except Exception:  # noqa: BLE001
+                            pass
                     value = _umapped
                 elif ref_re.match(value):
                     mapped = _map_single(value)
@@ -787,6 +825,43 @@ class ExcelMerger:
         result = "=" + "".join(out)
         for key, ref in _placeholders.items():
             result = result.replace(key, ref)
+
+        if _local_lookup_expansions:
+            def _fix_local_lookup(_m):
+                _fname = _m.group(1).upper()
+                _args = _split_args(_m.group(2))
+                if len(_args) < 3:
+                    return _m.group(0)
+                _carg = _args[1].strip()
+                for _k, _ng, _pre, _ncols in _local_lookup_expansions:
+                    if _k != _fname or _ng != _carg:
+                        continue
+                    try:
+                        _oldidx = int(_args[2].strip())
+                        _pp = _pre.split(",")
+                        if _fname == "VLOOKUP":
+                            if not (1 <= _oldidx <= _ncols):
+                                return _m.group(0)
+                            _chosen = _pp[_oldidx - 1]
+                            _cr, _cc = coordinate_to_tuple(_chosen.replace("$", ""))
+                            _stc = coordinate_to_tuple(_carg.split(":")[0].replace("$", ""))[1]
+                            _newidx = _cc - _stc + 1
+                        else:  # HLOOKUP: row index
+                            _nrows = len(_pp) // _ncols
+                            if not (1 <= _oldidx <= _nrows):
+                                return _m.group(0)
+                            _chosen = _pp[(_oldidx - 1) * _ncols]
+                            _cr, _cc = coordinate_to_tuple(_chosen.replace("$", ""))
+                            _strr = coordinate_to_tuple(_carg.split(":")[0].replace("$", ""))[0]
+                            _newidx = _cr - _strr + 1
+                        if _newidx != _oldidx:
+                            _args[2] = str(_newidx)
+                            return _m.group(0).split("(", 1)[0] + "(" + ",".join(_args) + ")"
+                    except Exception:  # noqa: BLE001
+                        pass
+                    break
+                return _m.group(0)
+            result = re.sub(r"(?i)(VLOOKUP|HLOOKUP)\(([^()]*)\)", _fix_local_lookup, result)
 
         def _rewrite_countif_calls(text):
             """把因范围拆分产生的多参数 COUNTIF 改成等价的多个 COUNTIF 相加。"""
@@ -1053,8 +1128,6 @@ class ExcelMerger:
                     return None
                 return None
 
-            _ambiguous_dynamic = [False]
-
             def _fix_index_scan(_txt):
                 _out = []
                 _pos = 0
@@ -1089,6 +1162,7 @@ class ExcelMerger:
                     _inner = _txt[_m.end():_j - 1]
                     _args = _split_top_args(_inner)
                     _replaced = False
+                    _replace_with = None
                     if len(_args) == 3:
                         for _carg, _pre, _orig_ncols in _index_expansions:
                             if _args[0].strip() != _carg:
@@ -1101,10 +1175,13 @@ class ExcelMerger:
                                 _nrows0 = len(_pp) // _ncols0
                                 _cn = _eval_num(_args[2])
                                 _rn = _eval_num(_args[1])
-                                if _cn is None and _nrows0 == 1:
-                                    # 动态列号可能是固定序号，也可能是固定字段：
-                                    # 无歧义信息时不能擅自改写，整式保留原文。
-                                    _ambiguous_dynamic[0] = True
+                                if (_cn is None and _nrows0 == 1 and _rn == 1
+                                        and len(_pp) == _ncols0):
+                                    # 动态列号无法保证原序时，保留“原字段集合”
+                                    # 的显式选择：CHOOSE(原选择器, 原第1项, 原第2项...)
+                                    _pref = _carg.rsplit("!", 1)[0] + "!" if "!" in _carg else ""
+                                    _choices = ",".join(_pref + _x for _x in _pp)
+                                    _replace_with = f"CHOOSE({_args[2].strip()},{_choices})"
                                 _chosen = None
                                 if _nrows0 == 1 and _cn is not None and 1 <= _cn <= len(_pp):
                                     _chosen = _pp[_cn - 1]
@@ -1127,7 +1204,9 @@ class ExcelMerger:
                             except Exception:  # noqa: BLE001
                                 pass
                             break
-                    if _replaced:
+                    if _replace_with is not None:
+                        _out.append(_replace_with)
+                    elif _replaced:
                         _out.append(_txt[_m.start():_m.end()] + ",".join(_args) + ")")
                     else:
                         _out.append(_txt[_m.start():_j])
@@ -1169,7 +1248,7 @@ class ExcelMerger:
                         break
                     _args = _split_top_args(_txt[_m.end():_j - 1])
                     _repl = False
-                    if len(_args) >= 3 and _m.group(1).upper() == "VLOOKUP":
+                    if len(_args) >= 3 and _m.group(1).upper() in ("VLOOKUP", "HLOOKUP"):
                         _carg = _args[1].strip()
                         for _ecarg, _pre, _orig_ncols in _index_expansions:
                             if _carg != _ecarg:
@@ -1177,16 +1256,31 @@ class ExcelMerger:
                             try:
                                 _ncols0 = int(_orig_ncols)
                                 _cn = _eval_num(_args[2])
-                                if _cn is not None and _ncols0 > 0 and 1 <= _cn <= _ncols0:
-                                    _chosen = _pre.split(",")[_cn - 1]
-                                    _cr, _cc = coordinate_to_tuple(_chosen.replace("$", ""))
-                                    _start = coordinate_to_tuple(
-                                        _carg.split("!")[-1].split(":")[0].replace("$", "")
-                                    )
-                                    _newcn = _cc - _start[1] + 1
-                                    if _newcn != _cn:
-                                        _args[2] = str(_newcn)
-                                        _repl = True
+                                if _m.group(1).upper() == "VLOOKUP":
+                                    if _cn is not None and _ncols0 > 0 and 1 <= _cn <= _ncols0:
+                                        _chosen = _pre.split(",")[_cn - 1]
+                                        _cr, _cc = coordinate_to_tuple(_chosen.replace("$", ""))
+                                        _start = coordinate_to_tuple(
+                                            _carg.split("!")[-1].split(":")[0].replace("$", "")
+                                        )
+                                        _newcn = _cc - _start[1] + 1
+                                        if _newcn != _cn:
+                                            _args[2] = str(_newcn)
+                                            _repl = True
+                                else:  # HLOOKUP: row index
+                                    _pp = _pre.split(",")
+                                    if _ncols0 > 0 and len(_pp) % _ncols0 == 0:
+                                        _nrows0 = len(_pp) // _ncols0
+                                        if _cn is not None and 1 <= _cn <= _nrows0:
+                                            _chosen = _pp[(_cn - 1) * _ncols0]
+                                            _cr, _cc = coordinate_to_tuple(_chosen.replace("$", ""))
+                                            _start = coordinate_to_tuple(
+                                                _carg.split("!")[-1].split(":")[0].replace("$", "")
+                                            )
+                                            _newrn = _cr - _start[0] + 1
+                                            if _newrn != _cn:
+                                                _args[2] = str(_newrn)
+                                                _repl = True
                             except Exception:  # noqa: BLE001
                                 pass
                             break
@@ -1197,8 +1291,6 @@ class ExcelMerger:
                     _pos = _j
                 return "".join(_out)
 
-            if _ambiguous_dynamic[0]:
-                return formula
             _iscan = _fix_lookup_scan(_iscan)
             for _i, _sv in enumerate(_imask_strings):
                 _iscan = _iscan.replace("\x02" + str(_i) + "\x02", _sv)
@@ -1540,16 +1632,11 @@ class ExcelMerger:
             )
             return _new if _had else _new[1:]
 
-        # 数据验证：范围与公式
+        # 数据验证：仅移动应用范围；公式由后续统一的
+        # _translate_workbook_dependencies 只翻一次，避免重复平移
         for _dv in getattr(getattr(ws, "data_validations", None), "dataValidation", []):
             if _dv.sqref is not None:
                 _dv.sqref = _shift_sqref(_dv.sqref)
-            for _attr in ("formula1", "formula2"):
-                _v = getattr(_dv, _attr, None)
-                if isinstance(_v, str) and _v:
-                    _nv = _shift_formula(_v)
-                    if _nv != _v:
-                        setattr(_dv, _attr, _nv)
 
         # 条件格式：重建列表，避免修改 sqref 破坏 dict key
         _old_cf = list(ws.conditional_formatting)
@@ -1572,6 +1659,11 @@ class ExcelMerger:
             _new_ref = _shift_sqref(_old_ref)
             if _new_ref != _old_ref:
                 _tbl.ref = _new_ref
+                try:
+                    if getattr(_tbl, "autoFilter", None) is not None:
+                        _tbl.autoFilter.ref = _new_ref
+                except Exception:  # noqa: BLE001
+                    pass
                 from openpyxl.utils.cell import range_boundaries
                 _c1, _r1, _c2, _r2 = range_boundaries(_new_ref)
                 try:
@@ -1608,30 +1700,38 @@ class ExcelMerger:
 
         for _ch in list(getattr(ws, "_charts", [])):
             _walk_chart(_ch)
+        # 其他工作表的图表也可能引用本表（如 Summary 图表取 Details!B2:B3）
+        _pwb = getattr(ws, "parent", None)
+        if _pwb is not None:
+            for _other in _pwb.worksheets:
+                if _other is ws:
+                    continue
+                for _ch in list(getattr(_other, "_charts", [])):
+                    _walk_chart(_ch)
 
         # 行列隐藏/尺寸等属性随插入平移
         if axis == "col":
-            for _key, _dim in list(ws.column_dimensions.items()):
+            _olddims = list(ws.column_dimensions.items())
+            ws.column_dimensions.clear()
+            for _key, _dim in _olddims:
                 try: _idx = column_index_from_string(_key)
                 except Exception: continue
-                if _idx >= insert_index:
-                    try: del ws.column_dimensions[_key]
-                    except Exception: pass
-                    _newletter = get_column_letter(_idx + 1)
-                    try:
-                        _dim.index = _newletter
-                        _dim.min = _idx + 1
-                        _dim.max = _idx + 1
-                    except Exception: pass
-                    ws.column_dimensions[_newletter] = _dim
+                _ni = _idx + 1 if _idx >= insert_index else _idx
+                _newletter = get_column_letter(_ni)
+                try:
+                    _dim.index = _newletter
+                    _dim.min = _ni
+                    _dim.max = _ni
+                except Exception: pass
+                ws.column_dimensions[_newletter] = _dim
         else:
-            for _key, _dim in list(ws.row_dimensions.items()):
-                if _key >= insert_index:
-                    try: del ws.row_dimensions[_key]
-                    except Exception: pass
-                    try: _dim.index = _key + 1
-                    except Exception: pass
-                    ws.row_dimensions[_key + 1] = _dim
+            _olddims = list(ws.row_dimensions.items())
+            ws.row_dimensions.clear()
+            for _key, _dim in _olddims:
+                _ni = _key + 1 if _key >= insert_index else _key
+                try: _dim.index = _ni
+                except Exception: pass
+                ws.row_dimensions[_ni] = _dim
 
         # 单元格超链接的 ref 不会随列插入自动改名
         for _row in ws.iter_rows():
@@ -2483,6 +2583,26 @@ class ExcelMerger:
         )
         ExcelMerger._detach_merged_ranges(target.worksheet)
         target.worksheet.delete_cols(del_col)
+        # 数据验证的 sqref 不随 delete_cols 自动移动
+        try:
+            from openpyxl.worksheet.cell_range import CellRange as _CellRange
+            for _dv in getattr(getattr(target.worksheet, "data_validations", None), "dataValidation", []):
+                if getattr(_dv, "sqref", None) is None:
+                    continue
+                _parts_new = []
+                for _part in str(_dv.sqref).split():
+                    _cr = _CellRange(_part)
+                    _lo = _cr.min_col - (1 if _cr.min_col > del_col else 0)
+                    _hi = _cr.max_col - (1 if _cr.max_col >= del_col else 0)
+                    if _hi < 1 or _lo > _hi:
+                        continue
+                    _parts_new.append(_CellRange(
+                        min_col=_lo, max_col=_hi,
+                        min_row=_cr.min_row, max_row=_cr.max_row,
+                    ).coord)
+                _dv.sqref = " ".join(_parts_new)
+        except Exception:  # noqa: BLE001
+            pass
         ExcelMerger._rebuild_merged_ranges(target.worksheet, new_specs)
         col_map = {
             i: (i if i < target_col_idx else i - 1)
